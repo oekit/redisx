@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -69,6 +70,11 @@ type PeriodLimit struct {
 	store     redis.Scripter
 	keyPrefix string
 	align     bool // 是否对齐自然周期
+
+	// closeOnce 守护 Close 防重入（仓规「Close + sync.Once」，2026-11-28
+	// 治理波 B1 契约燃尽）：stop（redisMonitor 内建 closeOnce）+ buckets
+	// 清空整段只执行一次。
+	closeOnce sync.Once
 
 	// rescue 降级配置（仅构造期经选项写入，判定路径只读）
 	rescue       RescueMode
@@ -290,8 +296,10 @@ func (l *PeriodLimit) bucketBuildFor(key string) LocalLimiter {
 // Close 后 Redis 故障不再自动回切（探活停转），已处于降级态的判定口径不变；
 // 限流器本体仍可调用（Take 照常执行），但宿主不应再使用已 Close 的实例。
 func (l *PeriodLimit) Close(_ context.Context) error {
-	l.stop()
-	l.buckets.clear()
+	l.closeOnce.Do(func() {
+		l.stop()
+		l.buckets.clear()
+	})
 	return nil
 }
 
