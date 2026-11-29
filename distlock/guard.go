@@ -296,13 +296,13 @@ func (g *BruteForceGuard) Reset(ctx context.Context, key string) error {
 // goroutine。Close 后 Fail/Check/Reset 一律返回 [ErrGuardClosed]——关闭后的
 // 实例不得复用（热更/重建场景：Close 旧实例，再 NewBruteForceGuard 新建）。
 // 分布式侧（Redis）无本地后台资源可释放，Reset 等状态清理与 Close 无关。
-func (g *BruteForceGuard) Close(_ context.Context) error {
+func (g *BruteForceGuard) Close(ctx context.Context) error {
 	g.closeOnce.Do(func() {
 		g.closed.Store(true)
 		g.memMu.Lock()
 		defer g.memMu.Unlock()
 		if g.mem != nil {
-			g.mem.Close()
+			g.mem.Close(ctx)
 		}
 	})
 	return nil
