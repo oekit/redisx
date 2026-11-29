@@ -1,3 +1,7 @@
+## [Unreleased]
+
+- refactor：`PeriodLimit.Close` / `TokenLimiter.Close` 防重入收编组件自身 sync.Once（matrix-tools code_pattern_gate B1，2026-11-28 治理波存量燃尽；签名不变，零 breaking）。方法文档此前宣称 sync.Once 幂等（探活停机 stop 经 redisMonitor 内建 closeOnce），现在守卫落在组件 Close 方法体：PeriodLimit 的 stop + 降级桶缓存清空、TokenLimiter 的 stop 整段只执行一次，重复调用行为与此前等价。
+
 ## [v0.16.8] — 2026-11-23
 
 - build: 依赖地板对齐（矩阵地板波次）——新地板：github.com/oekit/pkg v0.60.0 。零行为变化；已发布产物的 go.mod 地板此前滞后于矩阵登记版本，本版把新地板焊进已发布产物。

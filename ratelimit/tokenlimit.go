@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -34,6 +35,10 @@ type TokenLimiter struct {
 	*redisMonitor
 
 	rescueLimiter *xrate.Limiter
+
+	// closeOnce 守护 Close 防重入（仓规「Close + sync.Once」，2026-11-28
+	// 治理波 B1 契约燃尽）：stop（redisMonitor 内建 closeOnce）只执行一次。
+	closeOnce sync.Once
 }
 
 // TokenOption 配置 TokenLimiter 的可选参数。
@@ -175,6 +180,8 @@ func (l *TokenLimiter) onRedisFailure(n int) bool {
 // Close 后 Redis 故障不再自动回切（探活停转），判定口径不变（Allow 照常：
 // Redis 可用走 Redis，故障走本地桶）；本类型的兜底是单只持续桶，无缓存可清。
 func (l *TokenLimiter) Close(_ context.Context) error {
-	l.stop()
+	l.closeOnce.Do(func() {
+		l.stop()
+	})
 	return nil
 }
