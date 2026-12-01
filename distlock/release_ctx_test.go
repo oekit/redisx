@@ -162,7 +162,8 @@ func TestLocker_ReleaseBoundedWhenBackendHangs(t *testing.T) {
 		t.Fatalf("TryLock: %v", err)
 	}
 	// 预载解锁脚本：EVALSHA 一次命中，钩子恰好观测一次释放调用。
-	if err := unlockScript.Load(context.Background(), c).Err(); err != nil {
+	err = unlockScript.Load(context.Background(), c).Err()
+	if err != nil {
 		t.Fatalf("preload unlock script: %v", err)
 	}
 
@@ -223,7 +224,8 @@ func TestLocker_UnlockNoDeadlineAtRedisLayer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TryLock: %v", err)
 	}
-	if err := unlockScript.Load(context.Background(), c).Err(); err != nil {
+	err = unlockScript.Load(context.Background(), c).Err()
+	if err != nil {
 		t.Fatalf("preload unlock script: %v", err)
 	}
 
@@ -234,7 +236,8 @@ func TestLocker_UnlockNoDeadlineAtRedisLayer(t *testing.T) {
 	callerCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	if err := l.Unlock(callerCtx, "no-deadline-unlock", ownerID); err != nil {
+	err = l.Unlock(callerCtx, "no-deadline-unlock", ownerID)
+	if err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
 	if mr.Exists("lock:no-deadline-unlock") {
