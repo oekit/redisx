@@ -9,16 +9,6 @@ import (
 
 // --- data#357 回归：写后失效 vs 在途回源（确定性交错，Source 钩子内做失效） ---
 
-// mustJSON 测试内联序列化（对齐内置 JSON 编解码的字节形态）。
-func mustJSON(t *testing.T, v *testUser) []byte {
-	t.Helper()
-	b, err := defaultSerializer(v)
-	if err != nil {
-		t.Fatalf("serialize: %v", err)
-	}
-	return b
-}
-
 // TestGetOrLoad_BackfillSkippedAfterDel：读者 miss 后 Source 执行期间并发
 // Del（写后失效；此刻键本就不在，修复前 DEL 是 no-op、旧值穿越失效存活整个
 // 回填 TTL）。修后：Source 产物照常返回调用方（回填 best-effort 不改返回
@@ -181,8 +171,8 @@ func TestDelBackfillGuard_MinimalRepro(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Set 后 gen 键应在场: %v", err)
 	}
-	if err := c.Del(ctx, "k"); err != nil {
-		t.Fatalf("Del: %v", err)
+	if delErr := c.Del(ctx, "k"); delErr != nil {
+		t.Fatalf("Del: %v", delErr)
 	}
 	genAfter, err := client.Get(ctx, c.genKey(c.fullKey("k"))).Result()
 	if err != nil {
