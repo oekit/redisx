@@ -13,8 +13,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// defaultNullTTL 是 NullTTL 未设置（0）时的空值缓存默认 TTL。
-const defaultNullTTL = 1 * time.Minute
+// defaultNullTTL 是 NullTTL 未设置（0）时的空值缓存默认 TTL——单源引用
+// cache.DefaultNullTTL（pkg 侧 2026-12-01 数据族审计条目 5 落地的导出单源；
+// 2026-12-02 第七轮审计·数据族 条目 4a 收编）：此前 1min 常量双仓各持一份、
+// 靠注释「保持一致」同步，任一侧调整即静默漂移。包内历史名保留为别名，
+// 内部调用点不动。
+const defaultNullTTL = cache.DefaultNullTTL
 
 // defaultTTL 是 RedisConfig.TTL 未设置（0）时的缺省缓存 TTL。
 const defaultTTL = 24 * time.Hour
