@@ -29,12 +29,27 @@ import (
 // 只是不再污染缓存）。世代键 TTL（genTTL）内过期属良性：genBefore 与当前
 // 值比对不等即放弃，下次读重新回源。
 //
+// 守卫强度前提（2026-12-02 第七轮审计·数据族 Lane-2 P3-13 补档）：本守卫以
+// 「Source 时长 ≪ genTTL」为前提——世代值是**重置可复现**的计数（gen 键
+// 过期后 INCR 从 1 重计），不像 LocalCache 的全局单调 genSeq 永不复用。
+// 理论假放行形态：在途回源的 genBefore（过期前捕获）恰逢过期后新 Del 重建
+// 出相同计数值时比对相等 ⇒ 旧值灌回。该形态要求 Source 存活 ≈ genTTL
+// （48h）且过期后恰好只发生一次写——装饰器路径被 pkg/cache singleflight 的
+// 30s 共享回源上界封住（30s ≪ 48h），裸用路径下 48h 级 hung source 属病理
+// 形态，概率趋零非零。故与 LocalCache 守卫强度**非严格等价**（LocalCache
+// 用永不复用的单调序列封死同类碰撞）。要消除需把 bump 改 (INCR, SETNX
+// 时间戳) 二元组并同步改比对 Lua——成本覆盖全部写路径热区与一次脚本改版
+// （滚动升级期新旧世代值格式并存还会引入方向安全的假放弃噪声），收益仅抹
+// 掉趋零概率窗口，判不划算，以注释前提代替（裁决：注释档）。
+//
 // 开销：命中路径 +0 RTT；miss 路径 +1 GET；写路径（Del/Set 族）世代 bump
 // 与主操作同管道（不增加 RTT）。
 const (
 	genKeyPrefix = "gen:{"
 	genKeySuffix = "}"
-	genTTL       = 48 * time.Hour // 覆盖缺省回填 TTL 24h；过期属良性（比对不等即放弃）
+	// genTTL 覆盖缺省回填 TTL 24h；过期属良性（比对不等即放弃），前提是
+	// 「Source 时长 ≪ genTTL」（见上方守卫强度前提注释）。
+	genTTL = 48 * time.Hour
 )
 
 // backfillIfUnchanged Lua：KEYS[1]=世代键 KEYS[2]=条目键；
