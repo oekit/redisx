@@ -1,3 +1,7 @@
+## [v0.16.10] — 2026-12-01
+
+- - 2026-12-01 六路审计·弹性族条目 8（redisx#292）：bucketCache 清扫竞态代数化（epoch）——「建桶」与「回切清扫」并发交错下旧降级周期的桶可穿越清扫存活，下一故障窗口命中陈旧桶打破每窗口干净桶周期契约；clear 先推进 epoch、条目登记创建代数、get 快照校验过期自摘重试，顺带修复 winner 条目工厂返回 nil 不缓存的原语义缺口；附确定性交错回归（工厂闸门）+ -race 压测
+
 ## [v0.16.9] — 2026-11-30
 
 - refactor：`PeriodLimit.Close` / `TokenLimiter.Close` 防重入收编组件自身 sync.Once（matrix-tools code_pattern_gate B1，2026-11-28 治理波存量燃尽，oekit#262 台账项；签名不变，零 breaking）。方法文档此前宣称 sync.Once 幂等（探活停机 stop 经 redisMonitor 内建 closeOnce），现在守卫落在组件 Close 方法体：PeriodLimit 的 stop + 降级桶缓存清空、TokenLimiter 的 stop 整段只执行一次，重复调用行为与此前等价。
