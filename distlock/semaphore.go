@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/besteffort"
 	pkgdistlock "github.com/oekit/pkg/distlock"
 	"github.com/oekit/pkg/errors"
 	"github.com/redis/go-redis/v9"
@@ -54,6 +55,20 @@ return redis.call('ZREM', KEYS[1], ARGV[1])
 var semaphoreCleanupScript = redis.NewScript(`
 return redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
 `)
+
+// releaseTimeout 是 Semaphore.Release 弃子限时（besteffort.Do）的墙钟上界。
+//
+// 口径对齐 pkg/distlock.ReleaseTimeout（3s，单源在 pkg/distlock/withlock.go
+// ReleaseUncancelable）：context.WithoutCancel 只剥离调用方的取消信号
+// （连同 deadline），裸 WithoutCancel 的 ZREM 在网络半开/慢盘下只剩底层
+// socket ReadTimeout 兜底——真实墙钟上界由弃子限时补回（redisx#296 基准
+// 裁决：裸 WithTimeout 对 go-redis 默认配置（CTE=false）是虚构的，打不断
+// 在途 socket 读；CTE=true 则恰在到点取消还在途的命令）。到点返回
+// besteffort.ErrTimeout（不走 context.DeadlineExceeded），命令后台继续至
+// 自然完成。Locker.Unlock 的释放纪律由 pkg ReleaseUncancelable 单源承担
+// （WithLock 链路），本变量只参与 Semaphore 释放路径。
+// 包内 var 而非 const：测试可注入更短上界。
+var releaseTimeout = 3 * time.Second
 
 // Semaphore 是基于 Redis ZSET 的分布式信号量：同一时刻最多 max 个持有者，
 // 配额跨实例/跨进程共享——distlock.Locker 表达不了的「N 个持有者」场景
@@ -254,11 +269,15 @@ func (s *Semaphore) Renew(ctx context.Context, identifier string) (bool, error) 
 //
 // 与自动续期 watchdog 的时序（#126，对齐 Locker.Unlock 的 #115 口径）：
 // 释放（网络）先行、watchdog 后停——释放结果明确（nil，含幂等未持有）才停；
-// 通信故障时 watchdog 继续续期兜底（槽位可能仍在），调用方可重试 Release。
+// 通信故障与弃子到点同口径（结果未决：槽位可能仍在），watchdog 继续续期
+// 兜底，调用方可重试 Release。
 //
 // ctx 解耦（#257，与 Unlock 同口径对齐 pkg/distlock.ReleaseUncancelable）：
-// 调用方 ctx 已取消时仍必须把 ZREM 发出去，否则槽位孤儿到 slotTTL 过期；
-// WithoutCancel 剥离取消信号 + releaseTimeout 有界上界。
+// 调用方 ctx 已取消时仍必须把 ZREM 发出去，否则槽位孤儿到 slotTTL 过期。
+// 上界（redisx#296）：弃子限时 besteffort.Do 承担真实墙钟上界——到点向
+// 调用方返回 besteffort.ErrTimeout，ZREM 后台继续至自然完成（socket
+// ReadTimeout 兜底）；本层不再叠裸 WithTimeout（CTE=false 下虚构、CTE=true
+// 下恰在到点取消在途 ZREM），CTE 配置两态下语义一致。
 func (s *Semaphore) Release(ctx context.Context, identifier string) error {
 	if identifier == "" {
 		return errors.New("distlock: semaphore identifier must not be empty")
@@ -266,9 +285,14 @@ func (s *Semaphore) Release(ctx context.Context, identifier string) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
-	uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-	defer cancel()
-	_, err := semaphoreReleaseScript.Run(uctx, s.client, []string{s.key}, identifier).Result()
+	// WithoutCancel 先剥调用方取消（#257，取消不吞释放动作——取消/到期的
+	// ctx 会让 go-redis 在发包前返回 context.Canceled），besteffort.Do 再给
+	// 真实墙钟上界：到点返回 TimeoutError 时 ZREM 已在后台继续，之后没有
+	// 任何 deadline 会打断它。
+	err := besteffort.Do(context.WithoutCancel(ctx), releaseTimeout, "distlock.semaphore-release", func(uctx context.Context) error {
+		_, err := semaphoreReleaseScript.Run(uctx, s.client, []string{s.key}, identifier).Result()
+		return err
+	})
 	if err != nil {
 		return errors.Wrapf(err, "redis semaphore release failed")
 	}

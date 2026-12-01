@@ -49,16 +49,6 @@ var unlockScript = redis.NewScript(`
 	end
 `)
 
-// releaseTimeout 是 Unlock/Release 内部 Redis 调用的硬上界（#257）。
-//
-// 口径对齐 pkg/distlock.ReleaseUncancelable（withlock.go:74-105）：
-// context.WithoutCancel 只剥离调用方的取消信号 **和 deadline**，裸
-// WithoutCancel 的解锁在网络半开/慢盘时会永久挂起；叠加本超时补回上界。
-// 解锁超时按通信故障路径返回（watchdog 不停、状态保留、可重试），与
-// ReleaseUncancelable 「释放失败只记日志、租约/TTL 兜底」同一口径。
-// 包内 var 而非 const：测试可注入更短上界。
-var releaseTimeout = 3 * time.Second
-
 // renewScript Lua 续期脚本（原子 check-and-renew）。
 // 用 PEXPIRE 毫秒精度：SETEX秒级精度对 sub-second TTL 会截断为 0，
 // EXPIRE 0 在 Redis 里等价于立即删除。
@@ -334,9 +324,17 @@ func (l *RedisLocker) Unlock(ctx context.Context, key string, ownerID string) er
 	// defer lock.Unlock(ctx)` 的常见写法下，直接透传会让 go-redis 在发包前
 	// 返回 context.Canceled、脚本不执行，锁孤儿到 TTL 过期（ttl=30s 时
 	// watchdog 还会继续续期到 10×ttl）。WithoutCancel 剥掉取消信号，保留
-	// ctx 取值；releaseTimeout 补回硬上界，避免解锁永久挂起。
-	uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-	defer cancel()
+	// ctx 取值；WithLock 链路下外层传入的已是 WithoutCancel 形态，本层
+	// 再剥一次幂等，直接调用 Unlock 的 caller 同样受保护。
+	//
+	// 上界（redisx#296）：在外层释放纪律 pkg/distlock.ReleaseUncancelable
+	// 的 besteffort 弃子——到点向调用方返回 besteffort.ErrTimeout，DEL 在
+	// 后台继续至自然完成（socket ReadTimeout 兜底）。本层不再叠限时：裸
+	// WithTimeout 的 deadline 对 go-redis 默认配置（CTE=false）是虚构的
+	// （打不断在途 socket 读），CTE=true 则恰在弃子到点把「后台继续」的
+	// DEL 取消、孤儿锁窗口回归——本层无 deadline 后 CTE 配置两态下语义
+	// 一致。需要墙钟上界的直接调用方请走 ReleaseUncancelable（WithLock 即是）。
+	uctx := context.WithoutCancel(ctx)
 	result, err := unlockScript.Run(uctx, l.client, []string{l.lockKey(key)}, ownerID).Int()
 	if err != nil {
 		// 通信故障：锁可能仍在，watchdog 不停（继续续期兜底），状态原样保留。
