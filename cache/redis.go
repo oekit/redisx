@@ -201,20 +201,25 @@ func (c *RedisCache[T]) GetOrLoad(ctx context.Context, key string) (*T, error) {
 		return nil, nil
 	}
 
+	// data#357：miss 后、Source 前捕获失效代数快照——Source 执行期间的
+	// 写后失效（Del/Set 族，含其他实例的）会推进代数，回填比对不等即整笔
+	// 放弃（generation.go 的竞态推演）。仅 miss 路径 +1 GET，命中路径零开销。
+	fullKey := c.fullKey(key)
+	genBefore := c.generationBefore(ctx, fullKey)
+
 	source, err := c.cfg.Source(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 
-	// 3. 回填缓存
+	// 3. 回填缓存（代数守卫：gen 未变才写；放弃是安全的——失效刚发生，
+	// 下一次读重新回源拿新值，自愈。回填 best-effort 契约不变。）
 	if source == nil {
-		// 缓存空值防穿透：直写 nullValue 哨兵（#247）——不经 c.Set 回填，
-		// Set 对 nil fail-fast 与此无联动；此处写的是精确哨兵字节而非
-		// "null" JSON，读路径按 null marker 识别（防穿透语义成立）。
+		// 缓存空值防穿透：nullValue 哨兵（#247）——写的是精确哨兵字节而非
+		// "null" JSON，读路径按 null marker 识别（防穿透语义成立）。marker
+		// 与值回填同走代数守卫（被删行复活的 marker 同样不得穿越失效）。
 		if c.nullTTL > 0 {
-			if setErr := c.client.Set(ctx, c.fullKey(key), nullValue, c.nullTTL).Err(); setErr != nil {
-				c.log.Error("set null value error", "key", key, logx.ErrKey, setErr)
-			}
+			c.backfillGuarded(ctx, fullKey, genBefore, nullValue, c.nullTTL)
 		}
 		return nil, nil
 	}
@@ -225,10 +230,7 @@ func (c *RedisCache[T]) GetOrLoad(ctx context.Context, key string) (*T, error) {
 		return source, nil // 序列化失败仍返回数据
 	}
 
-	ttl := c.effectiveTTL()
-	if err := c.client.Set(ctx, c.fullKey(key), data, ttl).Err(); err != nil {
-		c.log.Error("set error", "key", key, logx.ErrKey, err)
-	}
+	c.backfillGuarded(ctx, fullKey, genBefore, string(data), c.effectiveTTL())
 
 	return source, nil
 }
@@ -271,7 +273,13 @@ func (c *RedisCache[T]) Set(ctx context.Context, key string, value *T) error {
 		return pkgerrors.Wrapf(err, "cache serialize")
 	}
 
-	return c.client.Set(ctx, fullKey, data, c.effectiveTTL()).Err()
+	// data#357：覆盖写同样推进世代（对齐 LocalCache #200「Del/覆盖写都
+	// 推进」口径）——在途回源不得穿越显式写。主写与 bump 同管道 1 RTT。
+	pipe := c.client.TxPipeline()
+	pipe.Set(ctx, fullKey, data, c.effectiveTTL())
+	c.bumpGeneration(pipe, fullKey)
+	_, err = pipe.Exec(ctx)
+	return err
 }
 
 // effectiveTTL 返回本实例的生效 TTL（redisx#164，缺省口径单源）：
@@ -312,7 +320,12 @@ func (c *RedisCache[T]) SetWithTTL(ctx context.Context, key string, value *T, tt
 		return pkgerrors.Wrapf(err, "cache serialize")
 	}
 
-	return c.client.Set(ctx, fullKey, data, ttl).Err()
+	// data#357：同 Set——显式写推进世代，主写与 bump 同管道。
+	pipe := c.client.TxPipeline()
+	pipe.Set(ctx, fullKey, data, ttl)
+	c.bumpGeneration(pipe, fullKey)
+	_, err = pipe.Exec(ctx)
+	return err
 }
 
 // SetRaw 设置原始字节数据（不经过序列化）。
@@ -331,13 +344,24 @@ func (c *RedisCache[T]) SetRaw(ctx context.Context, key string, data []byte, ttl
 	if ttl <= 0 {
 		return pkgerrors.Newf("cache SetRaw: ttl 必须 > 0（得到 %s）——0 会经 go-redis 写成永久键，与 Set 的 24h 缺省口径冲突（#113/#172）", ttl)
 	}
-	return c.client.Set(ctx, c.fullKey(key), data, ttl).Err()
+	// data#357：SetRaw 也是写面，同 Set 推进世代（裸字节写不豁免守卫契约）。
+	fullKey := c.fullKey(key)
+	pipe := c.client.TxPipeline()
+	pipe.Set(ctx, fullKey, data, ttl)
+	c.bumpGeneration(pipe, fullKey)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // Del 删除缓存。
 func (c *RedisCache[T]) Del(ctx context.Context, key string) error {
 	ctx = contextx.OrBackground(ctx)
-	return c.client.Del(ctx, c.fullKey(key)).Err()
+	fullKey := c.fullKey(key)
+	pipe := c.client.TxPipeline()
+	pipe.Del(ctx, fullKey)
+	c.bumpGeneration(pipe, fullKey) // data#357：失效留代数痕迹，在途回源不穿越（generation.go）
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // DelBatch 批量删除缓存。
@@ -348,11 +372,14 @@ func (c *RedisCache[T]) DelBatch(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	fullKeys := make([]string, len(keys))
-	for i, key := range keys {
-		fullKeys[i] = c.fullKey(key)
+	pipe := c.client.TxPipeline()
+	for _, key := range keys {
+		fullKey := c.fullKey(key)
+		pipe.Del(ctx, fullKey)
+		c.bumpGeneration(pipe, fullKey) // data#357：逐键留代数痕迹
 	}
-	return c.client.Del(ctx, fullKeys...).Err()
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // MGet 批量获取（管道一次往返，契约见 pkg/cache.BatchGetter——缺席语义
