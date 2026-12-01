@@ -1,3 +1,9 @@
+## [v0.16.11] — 2026-12-02
+
+- fix(cache): 回填代数守卫——写后失效不被在途回源击穿（#357，oekit/data 同号；对齐 LocalCache #200 契约的 Redis 面）：写面 Del/DelBatch/Set/SetWithTTL/SetRaw 同管道 bump 世代键 gen:{key}，GetOrLoad miss 后捕获世代快照、值与 null marker 回填经 Lua 代数比对——Source 执行期间同 key 被覆盖写/删除时旧时刻数据不再灌回复活。命中路径 +0 RTT、跨实例正确、Source 时长无界也正确；竞态交错确定性回归 ×3（Source 钩子交错形态）。随车同地板 pkg v0.68.2（含 besteffort 弃子限时与 distlock.ReleaseUncancelable 真实墙钟上界）
+
+关联问题单：redisx#357。
+
 ## [v0.16.10] — 2026-12-01
 
 - - 2026-12-01 六路审计·弹性族条目 8（redisx#292）：bucketCache 清扫竞态代数化（epoch）——「建桶」与「回切清扫」并发交错下旧降级周期的桶可穿越清扫存活，下一故障窗口命中陈旧桶打破每窗口干净桶周期契约；clear 先推进 epoch、条目登记创建代数、get 快照校验过期自摘重试，顺带修复 winner 条目工厂返回 nil 不缓存的原语义缺口；附确定性交错回归（工厂闸门）+ -race 压测
