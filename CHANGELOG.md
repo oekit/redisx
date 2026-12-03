@@ -1,3 +1,9 @@
+## [v0.16.12] — 2026-12-04
+
+- fix(distlock): 释放上界退役裸 WithTimeout——Unlock 直连弃子纪律、Semaphore.Release 迁 besteffort.Do（#308，第七轮审计 Lane1 P1；WithoutCancel 保留、deadline 退役——CTE 两态语义一致，fiction 测试翻转真实黑洞形态）；随车 cache.DefaultNullTTL 收编 pkg 单源（#307）+ cachetest 第 11 场景「回填 vs 写后失效」四子交错接入（#316）
+
+关联问题单：redisx#308。
+
 ## [v0.16.11] — 2026-12-02
 
 - fix(cache): 回填代数守卫——写后失效不被在途回源击穿（#357，oekit/data 同号；对齐 LocalCache #200 契约的 Redis 面）：写面 Del/DelBatch/Set/SetWithTTL/SetRaw 同管道 bump 世代键 gen:{key}，GetOrLoad miss 后捕获世代快照、值与 null marker 回填经 Lua 代数比对——Source 执行期间同 key 被覆盖写/删除时旧时刻数据不再灌回复活。命中路径 +0 RTT、跨实例正确、Source 时长无界也正确；竞态交错确定性回归 ×3（Source 钩子交错形态）。随车同地板 pkg v0.68.2（含 besteffort 弃子限时与 distlock.ReleaseUncancelable 真实墙钟上界）
