@@ -1,9 +1,14 @@
 package cache
 
-// RedisCache 契约套件接入点：跑 github.com/oekit/pkg/cache/cachetest 的 9 个
+// RedisCache 契约套件接入点：跑 github.com/oekit/pkg/cache/cachetest 的 11 个
 // 通用场景（miss (nil,nil)、Set/Get 往返覆盖、显式 TTL 过期、Del/DelBatch
 // 幂等、GetOrLoad 回填计数、null marker 防穿透、Refresh、并发混合、
-// nil_ctx_treated_as_background——nil ctx 按 Background 处理不 panic）。
+// nil_ctx_treated_as_background——nil ctx 按 Background 处理不 panic、
+// refresh_source_not_configured——未配源 Refresh fail-fast、
+// backfill_vs_write_invalidation——回填 vs 写后失效竞态仲裁，2026-12-02
+// 第七轮审计·数据族 Lane-2 条目 6：Del / 覆盖写 / null marker 路径落在
+// Source 执行中时旧值不得复活，负向控制钉守卫不误伤；本包的
+// backfill_race_test.go 是该场景的实现级回归，降为补充）。
 // 通用缓存语义由套件固化，本包不再重复编写。
 //
 // 本包为内部测试包（package cache）——cachetest import 的是 data/cache
