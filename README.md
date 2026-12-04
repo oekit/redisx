@@ -11,7 +11,7 @@
 ## 安装
 
 ```bash
-go get github.com/oekit/redisx@v0.16.12
+go get github.com/oekit/redisx@v0.17.0
 ```
 
 ## 这个仓库做什么
