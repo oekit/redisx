@@ -38,8 +38,8 @@ import (
 // 命令不执行）后两条半失败腿都不丢任务。注意 Lua 的原子性同样**不含回滚**：
 // 脚本中途出错时已执行的 redis.call 不回滚，脚本须按「失败可重试/幂等」设计。
 //
-// GetDelCompat 的 <6.2 回退不提供管道版：unknown command 只在 Exec 时才暴露，
-// 无法在排队期选择回退路径；老 Redis 请用单发 Client.GetDelCompat。
+// Redis 版本要求：根包命令面假定 Redis >= 6.2（如 GETDEL）；管道不做
+// 老版本回退探测（unknown command 只在 Exec 时暴露，无法在排队期分叉）。
 type Pipeline struct {
 	client *Client
 	pipe   redis.Pipeliner

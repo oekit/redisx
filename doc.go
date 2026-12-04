@@ -1,6 +1,6 @@
 // Package redisx 提供 Redis 客户端封装。
 //
-// 所有 enjoydream 后端服务共享此包，统一封装：key 前缀管理。
+// 所有 oekit 后端服务共享此包，统一封装：key 前缀管理。
 // 零可观测性副作用：构造不注入任何 tracing；需要 OpenTelemetry span 时
 // 用 github.com/oekit/tracing/redisotel 装饰器显式接入。
 //
