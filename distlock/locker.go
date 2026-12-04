@@ -11,6 +11,8 @@ import (
 	pkgerrors "github.com/oekit/pkg/errors"
 	stringx "github.com/oekit/pkg/stringx"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // log 是包级缺省 logger（懒解析全局 Default）。#120 后 RedisLocker 与
@@ -236,6 +238,7 @@ func (l *RedisLocker) lockKey(key string) string {
 // 返回 ("", err) 表示 Redis 错误。
 // 启用 WithAutoRenew 时，成功获取后与 Lock 对称地启动自动续期。
 func (l *RedisLocker) TryLock(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	ctx = contextx.OrBackground(ctx)
 	if l.client == nil && l.gracefulDegradation {
 		// graceful 模式下同样注册 lockState 保持 Lock/Unlock 状态机对称。
 		if l.autoRenew {
@@ -304,6 +307,7 @@ func (l *RedisLocker) TryLock(ctx context.Context, key string, ttl time.Duration
 // 原样回填（LoadOrStore 保证不覆盖窗口期新存入的第三个状态），绝不误杀
 // 新持有者的续期。
 func (l *RedisLocker) Unlock(ctx context.Context, key string, ownerID string) error {
+	ctx = contextx.OrBackground(ctx)
 	// graceful 降级模式没有真锁可删：只做状态机对称清理（watchdog 注册了
 	// 但无 goroutine），与旧行为一致。
 	if l.client == nil && l.gracefulDegradation {
@@ -386,6 +390,7 @@ func (l *RedisLocker) stopRenewState(key string, ownerID string) {
 // WithMaxAutoRenew 安全网约束。方法在具体类型 *RedisLocker 上、
 // 不进 Locker 接口（etcdx 等其他后端实现保持接口同形可互换）。
 func (l *RedisLocker) Renew(ctx context.Context, key, ownerID string, ttl time.Duration) (bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	if l.client == nil && l.gracefulDegradation {
 		return true, nil
 	}
@@ -431,6 +436,7 @@ func ttlMillis(ttl time.Duration) int64 {
 // 返回 (ownerID, nil) 表示成功。
 // 返回 ("", ErrLockTimeout) 表示超时未获取到。
 func (l *RedisLocker) Lock(ctx context.Context, key string, ttl time.Duration, timeout time.Duration) (string, error) {
+	ctx = contextx.OrBackground(ctx)
 	if l.client == nil && l.gracefulDegradation {
 		// graceful 模式下也尊重 WithAutoRenew：注册 lockState 让 Unlock
 		// 能找到并停止续期（虽然没真续期，状态机对称）。

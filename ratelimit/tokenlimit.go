@@ -9,6 +9,8 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	xrate "golang.org/x/time/rate"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // TokenLimiter 是基于 Redis 的分布式令牌桶限流器：以 keyPrefix 标识的
@@ -116,6 +118,7 @@ func NewTokenLimiter(rate, burst int, store redis.Scripter, keyPrefix string, op
 // Allow 判定是否允许 1 个事件，等价 AllowN(ctx, 1)。
 // 返回 false 表示超速丢弃；Redis 故障时行为见 WithTokenFallback。
 func (l *TokenLimiter) Allow(ctx context.Context) bool {
+	ctx = contextx.OrBackground(ctx)
 	return l.AllowN(ctx, 1)
 }
 
@@ -123,6 +126,7 @@ func (l *TokenLimiter) Allow(ctx context.Context) bool {
 // 返回 false 表示超速丢弃；Redis 故障时行为见 WithTokenFallback。
 // 本方法不阻塞（单次脚本往返）。
 func (l *TokenLimiter) AllowN(ctx context.Context, n int) bool {
+	ctx = contextx.OrBackground(ctx)
 	if n <= 0 {
 		return true
 	}

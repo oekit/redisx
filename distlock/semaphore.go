@@ -10,6 +10,8 @@ import (
 	pkgdistlock "github.com/oekit/pkg/distlock"
 	"github.com/oekit/pkg/errors"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // semaphoreAcquireScript 原子「清过期 → 已持有幂等刷新 → 容量检查 → 占槽」。
@@ -225,6 +227,7 @@ func (s *Semaphore) validate() error {
 // 启用 [WithSemaphoreAutoRenew] 时，占槽成功即启动自动续期 watchdog
 // （同一 identifier 重复 Acquire 会重启 watchdog，旧 goroutine 被安全停掉）。
 func (s *Semaphore) Acquire(ctx context.Context, identifier string) (bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	if identifier == "" {
 		return false, errors.New("distlock: semaphore identifier must not be empty")
 	}
@@ -248,6 +251,7 @@ func (s *Semaphore) Acquire(ctx context.Context, identifier string) (bool, error
 // watchdog 收到 false 应停止工作并重新 Acquire，继续执行会超出配额；
 // error 表示 Redis 通信故障，可重试。
 func (s *Semaphore) Renew(ctx context.Context, identifier string) (bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	if identifier == "" {
 		return false, errors.New("distlock: semaphore identifier must not be empty")
 	}
@@ -279,6 +283,7 @@ func (s *Semaphore) Renew(ctx context.Context, identifier string) (bool, error) 
 // ReadTimeout 兜底）；本层不再叠裸 WithTimeout（CTE=false 下虚构、CTE=true
 // 下恰在到点取消在途 ZREM），CTE 配置两态下语义一致。
 func (s *Semaphore) Release(ctx context.Context, identifier string) error {
+	ctx = contextx.OrBackground(ctx)
 	if identifier == "" {
 		return errors.New("distlock: semaphore identifier must not be empty")
 	}
@@ -312,6 +317,7 @@ func (s *Semaphore) Release(ctx context.Context, identifier string) error {
 // 日常路径无需显式调用——Acquire 内部已原子清理；本方法面向运维巡检
 // 与配额占用指标观测。
 func (s *Semaphore) Cleanup(ctx context.Context, olderThan time.Duration) (int64, error) {
+	ctx = contextx.OrBackground(ctx)
 	if err := s.validate(); err != nil {
 		return 0, err
 	}

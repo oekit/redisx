@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync/atomic"
 	"time"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // Source 表示一次限流判定的**依据**（#118）：Redis 分布式判定，或 Redis
@@ -192,6 +194,7 @@ func NewResilientLimiter(dist *PeriodLimit, local func(key string) LocalLimiter,
 // 做放行、只看 err 做告警。无论降级路径如何，Redis 侧配额都不被消耗。
 // 本方法不阻塞（单次脚本往返 + 故障时一次本地桶判定）。
 func (l *ResilientLimiter) Allow(ctx context.Context, key string) (Decision, error) {
+	ctx = contextx.OrBackground(ctx)
 	code, err := l.dist.Take(ctx, key)
 	switch code {
 	case Allowed, HitQuota, OverQuota:
@@ -227,6 +230,7 @@ func (l *ResilientLimiter) decideFallback(key string) Decision {
 // watchdog（#165），幂等。与 [PeriodLimit.Close] 同口径：Close 后 Redis 故障
 // 不再自动回切，判定口径不变；宿主不应再使用已 Close 的实例。
 func (l *ResilientLimiter) Close(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	if l.fallbackSeen.CompareAndSwap(true, false) {
 		l.localCache.clear()
 	}

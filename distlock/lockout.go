@@ -6,6 +6,8 @@ import (
 
 	"github.com/oekit/pkg/errors"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // lockoutFailScript 原子「窗口修剪 → 记失败 → 达阈值置锁定标记」。
@@ -153,6 +155,7 @@ func (l *Lockout) validate() error {
 // Milliseconds() 截断为 0，而 `PEXPIRE key 0` 在 Redis 语义是立即删键——
 // 失败计数每次写完即蒸发，防爆破锁永不触发（与续期 TTL 的 #54 同族护栏）。
 func (l *Lockout) Fail(ctx context.Context, key string) (int64, error) {
+	ctx = contextx.OrBackground(ctx)
 	if key == "" {
 		return 0, errors.New("distlock: lockout key must not be empty")
 	}
@@ -197,6 +200,7 @@ func (l *Lockout) failState(ctx context.Context, key string) (count int64, locke
 // Check 查询 key 是否处于锁定拒绝态：locked=true 时 remain 为剩余锁定时长
 // （供对外 429 文案），未锁定返回 (false, 0, nil)。
 func (l *Lockout) Check(ctx context.Context, key string) (bool, time.Duration, error) {
+	ctx = contextx.OrBackground(ctx)
 	if key == "" {
 		return false, 0, errors.New("distlock: lockout key must not be empty")
 	}
@@ -221,6 +225,7 @@ func (l *Lockout) Check(ctx context.Context, key string) (bool, time.Duration, e
 // Reset 清零 key 的失败计数并解除锁定（成功登录后调用；亦可用作管理员解封）。
 // key 未登记为 no-op（DEL 幂等）。
 func (l *Lockout) Reset(ctx context.Context, key string) error {
+	ctx = contextx.OrBackground(ctx)
 	if key == "" {
 		return errors.New("distlock: lockout key must not be empty")
 	}

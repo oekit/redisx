@@ -7,6 +7,8 @@ import (
 
 	"github.com/oekit/pkg/errors"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // Client 是带 key 前缀的 Redis 客户端封装。
@@ -148,6 +150,7 @@ func (c *Client) Close(_ context.Context) error {
 
 // Ping 测试连接。
 func (c *Client) Ping(ctx context.Context) *redis.StatusCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Ping(ctx)
 }
 

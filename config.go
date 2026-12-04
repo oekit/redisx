@@ -7,6 +7,8 @@ import (
 	"strconv"
 
 	pkgerrors "github.com/oekit/pkg/errors"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // RedisConfig 是 Redis 连接配置，可直接从 YAML 反序列化。
@@ -37,6 +39,7 @@ type RedisConfig struct {
 //	    Password: cfg.Redis.Password, DB: cfg.Redis.DB,
 //	})
 func NewClientFromConfig(ctx context.Context, cfg RedisConfig) (*Client, error) {
+	ctx = contextx.OrBackground(ctx)
 	if cfg.Host == "" {
 		return nil, pkgerrors.New("redisx: redis host is empty (config key redis.host)")
 	}

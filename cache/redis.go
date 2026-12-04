@@ -242,12 +242,16 @@ func (c *RedisCache[T]) GetBytes(ctx context.Context, key string) ([]byte, error
 // Set 设置缓存。
 //
 // value == nil fail-fast（#247）：默认 JSON 序列化对 nil 指针产出字节 "null"，
-// 旧读路径既不认 nullValue 哨兵、json.Unmarshal("null", &result) 又是无错
-// no-op ⇒ Get 返回 &T{} **零值伪命中**；同操作的 LocalCache 则存 nil、
-// Get 返回 (nil, nil)，同一 cache.Cache[T] 接口跨后端语义分叉。写侧继续
-// 拒绝：读侧虽已把存量 "null" 按 miss 自愈（#258），新写入仍不应制造
-// 「存了个值、读出来是 miss」的静默语义。表达「数据不存在」请走 GetOrLoad
+// 读路径 json.Unmarshal("null", &result) 是无错 no-op ⇒ Get 返回 &T{}
+// **零值伪命中**；同操作的 LocalCache 则存 nil、Get 返回 (nil, nil)，同一
+// cache.Cache[T] 接口跨后端语义分叉。写侧继续拒绝：新写入不应制造
+// 「存了个值、读出来是零值」的静默语义。表达「数据不存在」请走 GetOrLoad
 // 的 null marker（见 NullTTL），删除键请走 Del。
+//
+// v0.17.0 兼容面清除注记：v0.16.6 前旧代码经 Set(nil) 写出的 "null" 条目
+// 的读侧自愈（#258 升级窗口）已删除——若你曾用超长 NullTTL 写入 nil，
+// 升级前请清理这些键（精确字节为 "null" 的条目会被当普通值反序列化，
+// 表现为零值命中）；缺省 NullTTL（1min）场景无需处理（旧条目早已过期）。
 func (c *RedisCache[T]) Set(ctx context.Context, key string, value *T) error {
 	ctx = contextx.OrBackground(ctx)
 	if value == nil {

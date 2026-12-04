@@ -5,6 +5,8 @@ import (
 	"time"
 
 	pkgdistlock "github.com/oekit/pkg/distlock"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // WithLock 是便捷包装：加锁 → 执行 fn → 自动释放锁。
@@ -23,5 +25,6 @@ import (
 // 实例 logger，上提后统一走 slog 侧）。错误返回口径不变：Lock 失败包装为
 // `lock <key>: %w`，fn 的结果不被释放失败覆盖。
 func WithLock(ctx context.Context, locker Locker, key string, ttl time.Duration, timeout time.Duration, fn func() error) error {
+	ctx = contextx.OrBackground(ctx)
 	return pkgdistlock.WithLock(ctx, locker, key, ttl, timeout, fn)
 }

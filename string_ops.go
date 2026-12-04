@@ -5,12 +5,15 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // ==================== String 操作 ====================
 
 // Get 获取 key 的值。
 func (c *Client) Get(ctx context.Context, key string) *redis.StringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Get(ctx, c.convertKey(key))
 }
 
@@ -27,11 +30,13 @@ func (c *Client) Get(ctx context.Context, key string) *redis.StringCmd {
 // 对 0 取 24h 缺省、SetWithTTL 对 <=0 直接报错（redisx#113）；本方法是
 // go-redis 的直通封装，不做任何缺省改写。
 func (c *Client) Set(ctx context.Context, key string, value any, expiration time.Duration) *redis.StatusCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Set(ctx, c.convertKey(key), value, expiration)
 }
 
 // SetNX 仅当 key 不存在时设置。
 func (c *Client) SetNX(ctx context.Context, key string, value any, expiration time.Duration) *redis.BoolCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.SetNX(ctx, c.convertKey(key), value, expiration)
 }
 
@@ -45,6 +50,7 @@ func (c *Client) SetNX(ctx context.Context, key string, value any, expiration ti
 // 版本要求：Redis >= 6.2（GETDEL 命令）。v0.17.0 起不再提供 <6.2 的
 // Lua 回退（GetDelCompat 已删除——矩阵内外零消费方，老版本请升级 Redis）。
 func (c *Client) GetDel(ctx context.Context, key string) *redis.StringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.GetDel(ctx, c.convertKey(key))
 }
 
@@ -52,16 +58,19 @@ func (c *Client) GetDel(ctx context.Context, key string) *redis.StringCmd {
 
 // Del 删除一个或多个 key。
 func (c *Client) Del(ctx context.Context, keys ...string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Del(ctx, c.convertKeys(keys)...)
 }
 
 // Exists 检查 key 是否存在。
 func (c *Client) Exists(ctx context.Context, keys ...string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Exists(ctx, c.convertKeys(keys)...)
 }
 
 // Expire 设置 key 的过期时间。
 func (c *Client) Expire(ctx context.Context, key string, expiration time.Duration) *redis.BoolCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Expire(ctx, c.convertKey(key), expiration)
 }
 
@@ -69,20 +78,24 @@ func (c *Client) Expire(ctx context.Context, key string, expiration time.Duratio
 
 // Incr 将 key 的值加 1。
 func (c *Client) Incr(ctx context.Context, key string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Incr(ctx, c.convertKey(key))
 }
 
 // IncrBy 将 key 的值增加指定增量。
 func (c *Client) IncrBy(ctx context.Context, key string, value int64) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.IncrBy(ctx, c.convertKey(key), value)
 }
 
 // Decr 将 key 的值减 1。
 func (c *Client) Decr(ctx context.Context, key string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.Decr(ctx, c.convertKey(key))
 }
 
 // DecrBy 将 key 的值减少指定减量。
 func (c *Client) DecrBy(ctx context.Context, key string, value int64) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return c.client.DecrBy(ctx, c.convertKey(key), value)
 }
