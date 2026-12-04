@@ -12,6 +12,8 @@ import (
 
 	"github.com/oekit/redisx/internal/ctxerr"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // ErrGuardClosed 表示 BruteForceGuard 已被 Close：关停后的实例不得复用
@@ -182,6 +184,7 @@ type FailResult struct {
 // 实现（本次失败记在进程内窗口，单实例有界）；关闭时故障原样上抛。调用方
 // ctx 取消/超时不是 Redis 故障，不降级、原样上抛。
 func (g *BruteForceGuard) Fail(ctx context.Context, key string) (bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	res, err := g.FailWithResult(ctx, key)
 	return res.Locked, err
 }
@@ -198,6 +201,7 @@ func (g *BruteForceGuard) Fail(ctx context.Context, key string) (bool, error) {
 // 实现不暴露计数），NewlyLocked 为近似值（见 [FailResult.NewlyLocked]）；
 // 其余语义与 [BruteForceGuard.Fail] 一致（ctx 取消/超时不降级）。
 func (g *BruteForceGuard) FailWithResult(ctx context.Context, key string) (FailResult, error) {
+	ctx = contextx.OrBackground(ctx)
 	if key == "" {
 		return FailResult{}, pkgerrors.New("distlock: lockout key must not be empty")
 	}
@@ -232,6 +236,7 @@ func (g *BruteForceGuard) FailWithResult(ctx context.Context, key string) (FailR
 // MemFallback 打开时 Redis 故障自动降级到进程内实现（单实例视角的锁定态）；
 // 关闭时故障原样上抛。
 func (g *BruteForceGuard) Check(ctx context.Context, key string) (bool, time.Duration, error) {
+	ctx = contextx.OrBackground(ctx)
 	if key == "" {
 		return false, 0, pkgerrors.New("distlock: lockout key must not be empty")
 	}
@@ -264,6 +269,7 @@ func (g *BruteForceGuard) Check(ctx context.Context, key string) (bool, time.Dur
 // 的 Window/LockTTL 自然消亡。需要强一致解封的调用方应在 Redis 恢复后重试
 // Reset（幂等）；关闭 MemFallback 时故障原样上抛，无此边界。
 func (g *BruteForceGuard) Reset(ctx context.Context, key string) error {
+	ctx = contextx.OrBackground(ctx)
 	if key == "" {
 		return pkgerrors.New("distlock: lockout key must not be empty")
 	}
@@ -297,6 +303,7 @@ func (g *BruteForceGuard) Reset(ctx context.Context, key string) error {
 // 实例不得复用（热更/重建场景：Close 旧实例，再 NewBruteForceGuard 新建）。
 // 分布式侧（Redis）无本地后台资源可释放，Reset 等状态清理与 Close 无关。
 func (g *BruteForceGuard) Close(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	g.closeOnce.Do(func() {
 		g.closed.Store(true)
 		g.memMu.Lock()

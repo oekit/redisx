@@ -49,7 +49,7 @@
 // # 快速接入（推荐配合 ekit/data/redisx 使用）
 //
 //	redisClient, _ := redisx.NewClientFromAddr("localhost:6379", "", 0)
-//	locker := distlock.NewRedisLocker(redisClient.Client(), distlock.WithPrefix("fuxi"), distlock.WithGracefulDegradation())
+//	locker := distlock.NewRedisLocker(redisClient.Client(), distlock.WithPrefix("myservice"), distlock.WithGracefulDegradation())
 //
 //	// 便捷包装（推荐）
 //	err := distlock.WithLock(ctx, locker, "deploy:myapp:dev", 5*time.Minute, 10*time.Second, func() error {
@@ -146,7 +146,7 @@
 // 自动回收。长任务（克隆+推送之类可跑几十分钟）开启自动续期 watchdog
 // （#126，与 Lock 的 WithAutoRenew 家族同构——不再需要下游手拼 watchdog）：
 //
-//	sem := distlock.NewSemaphore(redisClient, "quota:git-sync", 4, 30*time.Second,
+//	sem := distlock.NewSemaphore(redisClient.Client(), "quota:git-sync", 4, 30*time.Second,
 //	    distlock.WithSemaphoreAutoRenew(),
 //	    distlock.WithSemaphoreMaxAutoRenew(-1), // 数小时长任务：取消 10×slotTTL 上限
 //	)

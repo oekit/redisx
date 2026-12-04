@@ -141,6 +141,42 @@ func TestPeriodLimit_Take_WindowResetViaFastForward(t *testing.T) {
 	}
 }
 
+// P2-8（v0.17.0 深度审计）：无 TTL 的存量计数键必须在后续 Take 时补回窗口
+// 过期——旧脚本只认「首次 INCRBY == 1」，遗留的永久键会让计数无限累计、
+// 窗口永不重置（限流退化为「只拦一次」）。miniredis 手工造永久键复现。
+func TestPeriodLimit_Take_PermanentKeyGetsWindowTTL(t *testing.T) {
+	store, mr := newTestStore(t)
+	l := NewPeriodLimit(time.Minute, 5, store, "sms")
+	ctx := context.Background()
+
+	// 模拟历史缺陷/手工写入遗留的永久计数键（无 TTL）。
+	if err := mr.Set("sms:legacy", "1"); err != nil {
+		t.Fatalf("seed permanent key: %v", err)
+	}
+	if ttl := mr.TTL("sms:legacy"); ttl != 0 {
+		t.Fatalf("precondition: expected permanent key (TTL=0), got %v", ttl)
+	}
+
+	// 非首计数（current=2）也必须补 EXPIRE。
+	if code, err := l.Take(ctx, "legacy"); err != nil || code != Allowed {
+		t.Fatalf("take: code=%d err=%v", code, err)
+	}
+	if ttl := mr.TTL("sms:legacy"); ttl <= 0 || ttl > time.Minute {
+		t.Fatalf("permanent counter must be repaired with window TTL, got %v", ttl)
+	}
+
+	// 已有 TTL 的窗口不续期（固定窗口语义不变）：时间推进后再 Take，
+	// 剩余 TTL 只会缩短，不会被重置回整窗。
+	before := mr.TTL("sms:legacy")
+	mr.FastForward(10 * time.Second)
+	if code, err := l.Take(ctx, "legacy"); err != nil || code != Allowed {
+		t.Fatalf("second take: code=%d err=%v", code, err)
+	}
+	if after := mr.TTL("sms:legacy"); after >= before {
+		t.Fatalf("existing window TTL must not be extended: before=%v after=%v", before, after)
+	}
+}
+
 func TestPeriodLimit_Take_EmptyPrefixUsesKeyAsIs(t *testing.T) {
 	store, mr := newTestStore(t)
 	l := NewPeriodLimit(time.Minute, 1, store, "")

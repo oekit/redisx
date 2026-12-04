@@ -9,8 +9,10 @@ import (
 )
 
 // lockState 管理单个锁/槽位的自动续期状态（per-key 隔离）。
-// ownerID 记录本状态对应的持有者（RedisLocker 的锁 ownerID / Semaphore 的
-// identifier），Unlock 时校验，防止超时后的陈旧持有者误杀新持有者的续期。
+// ownerID 记录本状态对应的持有者——RedisLocker 为锁 ownerID，Semaphore 为
+// 本代会话 token（P1-3 起由 identifier 改为随机 token，同 identifier 的旧会话
+// 不能误停新会话 watchdog）；停止/校验时比对，防止超时后的陈旧持有者误杀
+// 新持有者的续期。
 type lockState struct {
 	ownerID  string
 	stopChan chan struct{}

@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/oekit/pkg/errors"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // BloomFilter 是基于 RedisBloom 的布隆过滤器封装。
@@ -33,6 +35,7 @@ type BloomFilter struct {
 //   - errorRate: 误判率（如 0.01 表示 1%）；key 已存在时不生效
 //   - capacity: 预计元素数量；key 已存在时不生效
 func (c *Client) NewBloomFilter(ctx context.Context, key string, errorRate float64, capacity int64) (*BloomFilter, error) {
+	ctx = contextx.OrBackground(ctx)
 	bf := &BloomFilter{
 		client: c,
 		key:    key,
@@ -53,23 +56,27 @@ func (c *Client) NewBloomFilter(ctx context.Context, key string, errorRate float
 // Add 向布隆过滤器添加元素。
 // 返回 true 表示元素可能是新添加的，false 表示元素已存在。
 func (bf *BloomFilter) Add(ctx context.Context, item string) (bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	return bf.client.client.Do(ctx, "BF.ADD", bf.client.convertKey(bf.key), item).Bool()
 }
 
 // Exists 检查元素是否可能存在。
 // 返回 true 表示元素可能存在（有误判率），false 表示元素一定不存在。
 func (bf *BloomFilter) Exists(ctx context.Context, item string) (bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	return bf.client.client.Do(ctx, "BF.EXISTS", bf.client.convertKey(bf.key), item).Bool()
 }
 
 // MAdd 批量添加元素。
 // 返回每个元素的结果：true 表示新添加，false 表示已存在。
 func (bf *BloomFilter) MAdd(ctx context.Context, items ...string) ([]bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	return bf.mDo(ctx, "BF.MADD", items...)
 }
 
 // MExists 批量检查元素是否存在。
 func (bf *BloomFilter) MExists(ctx context.Context, items ...string) ([]bool, error) {
+	ctx = contextx.OrBackground(ctx)
 	return bf.mDo(ctx, "BF.MEXISTS", items...)
 }
 
@@ -98,6 +105,7 @@ func (bf *BloomFilter) mDo(ctx context.Context, cmd string, items ...string) ([]
 // Info 获取布隆过滤器信息。
 // BF.INFO 返回交替的 key-value 数组，本方法将其解析为 map。
 func (bf *BloomFilter) Info(ctx context.Context) (map[string]any, error) {
+	ctx = contextx.OrBackground(ctx)
 	cmd := bf.client.client.Do(ctx, "BF.INFO", bf.client.convertKey(bf.key))
 	if cmd.Err() != nil {
 		return nil, cmd.Err()

@@ -1,3 +1,18 @@
+## [v0.17.0] — 2026-12-04
+
+- **BREAKING**（0.x minor 窗口）：`GetDelCompat`（Redis < 6.2 的 Lua 回退）全链删除——根包命令面自此假定 Redis >= 6.2（GETDEL 等 6.2+ 命令）；矩阵内外零消费方，老服务端请升级 Redis 或停留 v0.16.x（README/doc.go/Pipeline 文档已标注版本要求）。
+- **BREAKING**（0.x minor 窗口）：Semaphore 会话纪元（深度审计 P1-3）——每次成功 Acquire 生成随机会话 token（crypto/rand 128 bit → 32 hex），由旁路 hash 按 identifier 绑定（键构造保证与主 ZSET 同 Cluster slot）；acquire/renew/release/cleanup Lua 全部按 token 校验。**Release/Renew 只作用于本实例 Acquire 建立的会话**（无本地会话时 Release 幂等 no-op；凭 identifier 跨实例代释放不再支持）：弃子到点后仍在后台续跑的 ZREM、迟到的旧会话 watchdog/stopAutoRenew 不再可能误删/误停同 identifier 的新会话；续期 token 不匹配或槽已过期一律拒绝（旧会话不能复活/续走别人的配额）；watchdog onLost/onGaveUp 按 token 清本地会话；Cleanup 分块清理并同步回收旁路字段（防无界残留）。
+- refactor: nil-ctx 纪律全仓归一——根包 47 方法 + BloomFilter + Pipeline(37) + distlock + ratelimit 共 111 个导出入口补 `contextx.OrBackground`；此前只有 cache/ 有兜底（#252），其余 nil ctx 直捅 go-redis 会在 deadline 检查 panic。
+- fix(cache): 深度审计 P1-1 世代守卫读序 TOCTOU——GetOrLoad miss 路径改为单次 `MGET [entry, gen]` 原子快照（值与世代取自同一时刻；快照里条目已存在直接按命中返回，miss 路径 2 次串行 GET → 1 RTT）。原先「先 GET entry、后 GET gen」时写落在两读之间，genBefore 读到写后新值，回填 Lua 比对通过 ⇒ 旧值覆盖新值。
+- fix(cache): 深度审计 P1-2 Cluster 跨 slot 写失败——Set/SetWithTTL/SetRaw/Del/DelBatch 弃 MULTI/TxPipeline，改**每键一个 Lua 脚本**（主写 + gen bump 原子）；批量删除走非事务 Pipeline（Cluster 按 slot 路由、跨 slot 自动分组）。世代键推导改为「条目键自带 hash tag 时 `gen:{tag}:<fullKey>`，无 tag 时 `gen:{<fullKey>}`」，与条目键同 slot（此前带 tag Prefix 的 gen 键内层 tag 不同 slot，单键写也会 ErrCrossSlot）。
+- fix(cache): 深度审计 P2-1 计数重置碰撞 + 存储放大——gen bump 由 INCR 计数改为 crypto/rand 16B 十六进制随机 token，比较语义从「代数相等」改「token 相等」——gen 键过期重建不再出现「1==1」假放行；genTTL 48h → 10min（singleflight 30s 回源上界 ×20 余量），短 TTL 高基数缓存不再为每次写续期 48h 键。
+- fix(cache): 深度审计 P2-2 TTL 语义分裂——`cfg.TTL < 0` 构造期 panic（对齐 ratelimit 构造器 fail-fast 先例；0=缺省 24h、正值=缓存时长，负值无合法语义）——此前 Set 静默写永久键、GetOrLoad 回填 PX 负值报 invalid expire time；回填与写脚本的 PX 亚毫秒统一抬到 1ms（对齐 distlock.ttlMillis）。
+- fix(ratelimit): 深度审计 P2-8 固定窗口永久键——PeriodLimit 脚本在首次计数之外，对无 TTL 的存量计数键（TTL < 0）补 EXPIRE 重建窗口边界；此前遗留永久键会让计数无限累计、窗口永不重置（限流退化为「只拦一次」）。已有 TTL 的窗口不续期（固定窗口语义不变）。
+- 升级说明（cache）：gen 键旧形态（自增计数 + 48h；tagged Prefix 下为跨 slot 形态）不迁移、不清理，按各自原 TTL 自然过期，无数据迁移脚本。滚动升级混跑时新读者对旧计数只做不等比对（多放弃、不假放行）；旧版本写者对已切换为 token 的 gen 键执行 INCR 会短暂报整数解析错误（MULTI 内主值 SET 仍生效），建议整批升级。另：Prefix/键含不平衡 `}` 且无有效 hash tag 时无法镜像 Cluster slot，写脚本会被 CROSSSLOT 拒绝（单机/主从不受影响）。`legacyJSONNull`（#258 旧版 Set(nil) 写出 "null" 的读侧自愈）经复核**保留至 0.18/1.0**——旧写侧 TTL 为 cfg.TTL（缺省 24h）或 SetWithTTL 任意值，滚动升级新读者先于旧写者的窗口未关闭。
+- docs: distlock 文档错误面修正——Semaphore 示例改传 `redisClient.Client()`（原示例传 `*redisx.Client` 不可编译）；快速接入示例的旧服务名 `fuxi` 改 `myservice`；cache/doc.go 与 generation.go 补升级说明。
+
+关联问题单：redisx#252、redisx#258。
+
 ## [v0.16.12] — 2026-12-04
 
 - fix(distlock): 释放上界退役裸 WithTimeout——Unlock 直连弃子纪律、Semaphore.Release 迁 besteffort.Do（#308，第七轮审计 Lane1 P1；WithoutCancel 保留、deadline 退役——CTE 两态语义一致，fiction 测试翻转真实黑洞形态）；随车 cache.DefaultNullTTL 收编 pkg 单源（#307）+ cachetest 第 11 场景「回填 vs 写后失效」四子交错接入（#316）

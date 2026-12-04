@@ -19,6 +19,10 @@ go get github.com/oekit/redisx@v0.16.12
 `redisx` 是 **Redis 全家桶**：客户端封装（根包）、分布式缓存后端（`cache`）、
 分布式锁与分布式信号量（`distlock`）、分布式限流（`ratelimit`）。
 
+**Redis 版本要求（v0.17.0 起）**：Redis >= 6.2。根包命令面直接使用
+GETDEL 等 6.2+ 命令；v0.16.x 及更早的 `<6.2` Lua 回退（`GetDelCompat`）
+已删除——老版本 Redis 请升级服务端，或停留在 v0.16.x。
+
 ## 组成
 
 | 包 | 做什么 |

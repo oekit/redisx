@@ -9,6 +9,8 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	xrate "golang.org/x/time/rate"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // Take 判定三态。与 go-zero core/limit 同名语义对齐，取值一致。
@@ -214,6 +216,7 @@ func (l *PeriodLimit) Rescue() RescueMode {
 //     快路径（不再每次请求白付一次失败的往返）；
 //   - 需要**可观测**的降级判定（Source 显式区分）用 [ResilientLimiter]。
 func (l *PeriodLimit) Take(ctx context.Context, key string) (int, error) {
+	ctx = contextx.OrBackground(ctx)
 	// 降级快路径：探活已判 Redis 故障时直接走本地降级口径（TokenLimiter
 	// reserveN 同款），不再触碰 Redis。
 	if l.rescue != RescueOff && !l.redisAlive.Load() {

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/pkg/contextx"
 )
 
 // Pipeline 是 redis.Pipeliner 的键前缀代理：管道上排队的命令与单发命令同口径，
@@ -38,8 +40,8 @@ import (
 // 命令不执行）后两条半失败腿都不丢任务。注意 Lua 的原子性同样**不含回滚**：
 // 脚本中途出错时已执行的 redis.call 不回滚，脚本须按「失败可重试/幂等」设计。
 //
-// GetDelCompat 的 <6.2 回退不提供管道版：unknown command 只在 Exec 时才暴露，
-// 无法在排队期选择回退路径；老 Redis 请用单发 Client.GetDelCompat。
+// Redis 版本要求：根包命令面假定 Redis >= 6.2（如 GETDEL）；管道不做
+// 老版本回退探测（unknown command 只在 Exec 时暴露，无法在排队期分叉）。
 type Pipeline struct {
 	client *Client
 	pipe   redis.Pipeliner
@@ -63,6 +65,7 @@ func (p *Pipeline) Raw() redis.Pipeliner {
 // 成功**，必须逐条检查 Cmder.Err()。需要「整批成功」的可直接判出口用
 // ExecChecked。
 func (p *Pipeline) Exec(ctx context.Context) ([]redis.Cmder, error) {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Exec(ctx)
 }
 
@@ -86,6 +89,7 @@ func (p *Pipeline) Exec(ctx context.Context) ([]redis.Cmder, error) {
 // 只返回 error：各命令的结果从排队期方法返回的 Cmder 读取（与 Exec 返回
 // 的 []Cmder 是同一批对象）。
 func (p *Pipeline) ExecChecked(ctx context.Context) error {
+	ctx = contextx.OrBackground(ctx)
 	cmds, execErr := p.pipe.Exec(ctx)
 	errs := make([]error, 0, len(cmds))
 	for _, cmd := range cmds {
@@ -143,6 +147,7 @@ func (p *Pipeline) Len() int {
 
 // Get 获取 key 的值。
 func (p *Pipeline) Get(ctx context.Context, key string) *redis.StringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Get(ctx, p.client.convertKey(key))
 }
 
@@ -151,17 +156,20 @@ func (p *Pipeline) Get(ctx context.Context, key string) *redis.StringCmd {
 // expiration 语义与 Client.Set 直通一致（redisx#216）：0 = 永久键（不下发
 // 过期参数），需要过期请传正值；-1 = redis.KeepTTL。
 func (p *Pipeline) Set(ctx context.Context, key string, value any, expiration time.Duration) *redis.StatusCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Set(ctx, p.client.convertKey(key), value, expiration)
 }
 
 // SetNX 仅当 key 不存在时设置。
 func (p *Pipeline) SetNX(ctx context.Context, key string, value any, expiration time.Duration) *redis.BoolCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.SetNX(ctx, p.client.convertKey(key), value, expiration)
 }
 
 // GetDel 原子返回 key 的值并删除该键（Redis GETDEL，要求 Redis >= 6.2）。
 // 与单发 Client.GetDel 同口径：convertKey 应用 key 前缀，缺失键回 redis.Nil。
 func (p *Pipeline) GetDel(ctx context.Context, key string) *redis.StringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.GetDel(ctx, p.client.convertKey(key))
 }
 
@@ -169,16 +177,19 @@ func (p *Pipeline) GetDel(ctx context.Context, key string) *redis.StringCmd {
 
 // Del 删除一个或多个 key。
 func (p *Pipeline) Del(ctx context.Context, keys ...string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Del(ctx, p.client.convertKeys(keys)...)
 }
 
 // Exists 检查 key 是否存在。
 func (p *Pipeline) Exists(ctx context.Context, keys ...string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Exists(ctx, p.client.convertKeys(keys)...)
 }
 
 // Expire 设置 key 的过期时间。
 func (p *Pipeline) Expire(ctx context.Context, key string, expiration time.Duration) *redis.BoolCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Expire(ctx, p.client.convertKey(key), expiration)
 }
 
@@ -186,21 +197,25 @@ func (p *Pipeline) Expire(ctx context.Context, key string, expiration time.Durat
 
 // Incr 将 key 的值加 1。
 func (p *Pipeline) Incr(ctx context.Context, key string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Incr(ctx, p.client.convertKey(key))
 }
 
 // IncrBy 将 key 的值增加指定增量。
 func (p *Pipeline) IncrBy(ctx context.Context, key string, value int64) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.IncrBy(ctx, p.client.convertKey(key), value)
 }
 
 // Decr 将 key 的值减 1。
 func (p *Pipeline) Decr(ctx context.Context, key string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Decr(ctx, p.client.convertKey(key))
 }
 
 // DecrBy 将 key 的值减少指定减量。
 func (p *Pipeline) DecrBy(ctx context.Context, key string, value int64) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.DecrBy(ctx, p.client.convertKey(key), value)
 }
 
@@ -208,21 +223,25 @@ func (p *Pipeline) DecrBy(ctx context.Context, key string, value int64) *redis.I
 
 // HGet 获取 hash 中指定字段的值。
 func (p *Pipeline) HGet(ctx context.Context, key, field string) *redis.StringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.HGet(ctx, p.client.convertKey(key), field)
 }
 
 // HSet 设置 hash 中的一个或多个字段。
 func (p *Pipeline) HSet(ctx context.Context, key string, values ...any) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.HSet(ctx, p.client.convertKey(key), values...)
 }
 
 // HDel 删除 hash 中的一个或多个字段。
 func (p *Pipeline) HDel(ctx context.Context, key string, fields ...string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.HDel(ctx, p.client.convertKey(key), fields...)
 }
 
 // HGetAll 获取 hash 中所有字段和值。
 func (p *Pipeline) HGetAll(ctx context.Context, key string) *redis.MapStringStringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.HGetAll(ctx, p.client.convertKey(key))
 }
 
@@ -230,31 +249,37 @@ func (p *Pipeline) HGetAll(ctx context.Context, key string) *redis.MapStringStri
 
 // LPush 将一个或多个值插入列表头部。
 func (p *Pipeline) LPush(ctx context.Context, key string, values ...any) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.LPush(ctx, p.client.convertKey(key), values...)
 }
 
 // RPush 将一个或多个值插入列表尾部。
 func (p *Pipeline) RPush(ctx context.Context, key string, values ...any) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.RPush(ctx, p.client.convertKey(key), values...)
 }
 
 // LPop 移除并返回列表头部元素。
 func (p *Pipeline) LPop(ctx context.Context, key string) *redis.StringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.LPop(ctx, p.client.convertKey(key))
 }
 
 // RPop 移除并返回列表尾部元素。
 func (p *Pipeline) RPop(ctx context.Context, key string) *redis.StringCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.RPop(ctx, p.client.convertKey(key))
 }
 
 // LRange 获取列表指定范围的元素。
 func (p *Pipeline) LRange(ctx context.Context, key string, start, stop int64) *redis.StringSliceCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.LRange(ctx, p.client.convertKey(key), start, stop)
 }
 
 // LLen 获取列表长度。
 func (p *Pipeline) LLen(ctx context.Context, key string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.LLen(ctx, p.client.convertKey(key))
 }
 
@@ -262,21 +287,25 @@ func (p *Pipeline) LLen(ctx context.Context, key string) *redis.IntCmd {
 
 // SAdd 向集合添加一个或多个成员。
 func (p *Pipeline) SAdd(ctx context.Context, key string, members ...any) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.SAdd(ctx, p.client.convertKey(key), members...)
 }
 
 // SMembers 获取集合所有成员。
 func (p *Pipeline) SMembers(ctx context.Context, key string) *redis.StringSliceCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.SMembers(ctx, p.client.convertKey(key))
 }
 
 // SIsMember 判断成员是否在集合中。
 func (p *Pipeline) SIsMember(ctx context.Context, key string, member any) *redis.BoolCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.SIsMember(ctx, p.client.convertKey(key), member)
 }
 
 // SRem 从集合移除一个或多个成员。
 func (p *Pipeline) SRem(ctx context.Context, key string, members ...any) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.SRem(ctx, p.client.convertKey(key), members...)
 }
 
@@ -284,26 +313,31 @@ func (p *Pipeline) SRem(ctx context.Context, key string, members ...any) *redis.
 
 // ZAdd 向有序集合添加一个或多个成员。
 func (p *Pipeline) ZAdd(ctx context.Context, key string, members ...redis.Z) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.ZAdd(ctx, p.client.convertKey(key), members...)
 }
 
 // ZRange 获取有序集合指定范围的成员。
 func (p *Pipeline) ZRange(ctx context.Context, key string, start, stop int64) *redis.StringSliceCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.ZRange(ctx, p.client.convertKey(key), start, stop)
 }
 
 // ZRangeWithScores 获取有序集合指定范围的成员（含分数）。
 func (p *Pipeline) ZRangeWithScores(ctx context.Context, key string, start, stop int64) *redis.ZSliceCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.ZRangeWithScores(ctx, p.client.convertKey(key), start, stop)
 }
 
 // ZRem 从有序集合移除一个或多个成员。
 func (p *Pipeline) ZRem(ctx context.Context, key string, members ...any) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.ZRem(ctx, p.client.convertKey(key), members...)
 }
 
 // ZCard 获取有序集合的成员数。
 func (p *Pipeline) ZCard(ctx context.Context, key string) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.ZCard(ctx, p.client.convertKey(key))
 }
 
@@ -311,21 +345,25 @@ func (p *Pipeline) ZCard(ctx context.Context, key string) *redis.IntCmd {
 
 // Eval 执行 Lua 脚本。
 func (p *Pipeline) Eval(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Eval(ctx, script, p.client.convertKeys(keys), args...)
 }
 
 // EvalSha 通过 SHA1 执行已缓存的 Lua 脚本。
 func (p *Pipeline) EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.EvalSha(ctx, sha1, p.client.convertKeys(keys), args...)
 }
 
 // EvalRO 执行只读 Lua 脚本。
 func (p *Pipeline) EvalRO(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.EvalRO(ctx, script, p.client.convertKeys(keys), args...)
 }
 
 // EvalShaRO 通过 SHA1 执行已缓存的只读 Lua 脚本。
 func (p *Pipeline) EvalShaRO(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.EvalShaRO(ctx, sha1, p.client.convertKeys(keys), args...)
 }
 
@@ -333,5 +371,6 @@ func (p *Pipeline) EvalShaRO(ctx context.Context, sha1 string, keys []string, ar
 
 // Publish 向频道发布消息（频道名经 convertKey 套前缀，与单发 Client.Publish 同口径）。
 func (p *Pipeline) Publish(ctx context.Context, channel string, message any) *redis.IntCmd {
+	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Publish(ctx, p.client.convertKey(channel), message)
 }
