@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -193,5 +194,145 @@ func TestSetNilFailFastUnchanged(t *testing.T) {
 	c := NewRedisCache(client, cfg)
 	if err := c.Set(context.Background(), "k", nil); err == nil {
 		t.Fatal("Set(nil) 必须 fail-fast（#247）")
+	}
+}
+
+// --- v0.17.0 深度审计 P1-1：世代守卫读序 TOCTOU（MGET 原子快照） ---
+
+// TestGetOrLoad_WriteBeforeSnapshotWins 确定性交错：读值与读世代是同一次
+// MGET，写落在「旧实现的 entry GET 已 miss、gen GET 未发生」窗口内。
+// beforeMGet 钩子在快照转发前同步完成一次并发 Set——新实现把这次写收进
+// 同一快照，读者必须直接看到新值（不回源、更不得用旧值覆盖）；若回退为
+// 「GET entry 后再 GET gen」，钩子不触发，Source 的旧值会通过写后 gen 比对
+// 覆盖新值，本用例失败。
+func TestGetOrLoad_WriteBeforeSnapshotWins(t *testing.T) {
+	client, _ := newTestRedisClient(t)
+	rec := newRecordingClient(t, client)
+	loads := atomic.Int32{}
+	cfg := RedisConfig[testUser]{
+		Prefix: "race:",
+		TTL:    time.Hour,
+		Source: func(context.Context, string) (*testUser, error) {
+			loads.Add(1)
+			return &testUser{Name: "stale-v0"}, nil
+		},
+	}
+	c := NewRedisCache[testUser](rec, cfg)
+	var once sync.Once
+	rec.beforeMGet = func() {
+		once.Do(func() {
+			// 并发实例在快照前完成一次显式写（走完整写路径：SET + bump）。
+			if err := c.Set(context.Background(), "k", &testUser{Name: "fresh-v1"}); err != nil {
+				t.Errorf("concurrent set: %v", err)
+			}
+		})
+	}
+
+	ctx := context.Background()
+	got, err := c.GetOrLoad(ctx, "k")
+	if err != nil {
+		t.Fatalf("GetOrLoad: %v", err)
+	}
+	if got == nil || got.Name != "fresh-v1" {
+		t.Fatalf("写落在快照前，读者/回填却用旧值覆盖了新值（P1-1 TOCTOU 复现）: got=%+v", got)
+	}
+	if loads.Load() != 0 {
+		t.Fatalf("快照已命中新值，不得回源（loads=%d）", loads.Load())
+	}
+	cached, err := c.Get(ctx, "k")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if cached == nil || cached.Name != "fresh-v1" {
+		t.Fatalf("缓存里新值已被旧值覆盖: got=%+v", cached)
+	}
+}
+
+// TestGetOrLoad_MissPathSingleAtomicMGet 结构性钉死：miss 路径只有一次
+// MGET [entry, gen]（无串行 GET），回填脚本的 genBefore 直接来自该快照。
+func TestGetOrLoad_MissPathSingleAtomicMGet(t *testing.T) {
+	client, mr := newTestRedisClient(t)
+	rec := newRecordingClient(t, client)
+	loads := 0
+	c := NewRedisCache[testUser](rec, RedisConfig[testUser]{
+		Prefix: "race:",
+		TTL:    time.Hour,
+		Source: func(context.Context, string) (*testUser, error) {
+			loads++
+			return &testUser{Name: "v1"}, nil
+		},
+	})
+	// 预置世代痕迹：快照必须把 token 一并取回（旧实现是第二次串行 GET）。
+	if err := mr.Set(c.genKey(c.fullKey("k")), "tok-sentinel"); err != nil {
+		t.Fatalf("seed gen: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := c.GetOrLoad(ctx, "k"); err != nil {
+		t.Fatalf("GetOrLoad: %v", err)
+	}
+	if loads != 1 {
+		t.Fatalf("loads = %d, want 1", loads)
+	}
+	if got := rec.countGet(); got != 0 {
+		t.Fatalf("miss 路径不得走串行 GET（TOCTOU 来源），got %d 次", got)
+	}
+	if got := rec.countMGet(); got != 1 {
+		t.Fatalf("miss 路径 MGET 次数 = %d, want 1 次原子快照", got)
+	}
+	mgot := rec.mgetKeys()
+	if len(mgot) != 1 || len(mgot[0]) != 2 ||
+		mgot[0][0] != c.fullKey("k") || mgot[0][1] != c.genKey(c.fullKey("k")) {
+		t.Fatalf("MGET 键序应为 [entry, gen]，得到 %v", mgot)
+	}
+	var backfills int
+	for _, call := range rec.calls() {
+		if len(call.args) == 3 { // backfill: genBefore, value, PX ms
+			backfills++
+			if call.args[0] != "tok-sentinel" {
+				t.Fatalf("回填 genBefore = %v, want 来自 MGET 快照的 tok-sentinel", call.args[0])
+			}
+		}
+	}
+	if backfills != 1 {
+		t.Fatalf("回填脚本调用 %d 次, want 1", backfills)
+	}
+}
+
+// TestGetOrLoad_SnapshotHitSkipsSource 快照里条目已存在直接按命中返回：
+// 不回源、不回填（miss 路径 1 次 MGET 的收益来自这里）。
+func TestGetOrLoad_SnapshotHitSkipsSource(t *testing.T) {
+	client, _ := newTestRedisClient(t)
+	rec := newRecordingClient(t, client)
+	loads := 0
+	c := NewRedisCache[testUser](rec, RedisConfig[testUser]{
+		Prefix: "race:",
+		TTL:    time.Hour,
+		Source: func(context.Context, string) (*testUser, error) {
+			loads++
+			return &testUser{Name: "should-not-be-called"}, nil
+		},
+	})
+	ctx := context.Background()
+	if err := c.Set(ctx, "k", &testUser{Name: "hit"}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	rec.reset()
+
+	got, err := c.GetOrLoad(ctx, "k")
+	if err != nil {
+		t.Fatalf("GetOrLoad: %v", err)
+	}
+	if got == nil || got.Name != "hit" {
+		t.Fatalf("命中快照返回错误值: %+v", got)
+	}
+	if loads != 0 {
+		t.Fatalf("命中路径调用了 Source %d 次", loads)
+	}
+	if calls := rec.calls(); len(calls) != 0 {
+		t.Fatalf("命中路径不得产生写/回填脚本: %+v", calls)
+	}
+	if n := rec.countMGet(); n != 1 {
+		t.Fatalf("GetOrLoad 应只做 1 次 MGET，got %d", n)
 	}
 }

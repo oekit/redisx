@@ -1,3 +1,12 @@
+## [v0.17.0] — 2026-12-04
+
+- fix(cache): 深度审计四项（P1×2 / P2×2，无 API 签名变化，行为按 breaking 窗口直接切换）：
+  - **P1-1 世代守卫读序 TOCTOU**：GetOrLoad miss 路径改为单次 `MGET [entry, gen]` 原子快照——值与世代取自同一时刻；快照里条目已存在直接按命中返回（miss 路径 2 次串行 GET → 1 RTT）。原先「先 GET entry、后 GET gen」时写落在两读之间，genBefore 读到写后新值，回填 Lua 比对通过 ⇒ 旧值覆盖新值。
+  - **P1-2 Cluster 跨 slot 写失败**：Set/SetWithTTL/SetRaw/Del/DelBatch 弃 MULTI/TxPipeline，改**每键一个 Lua 脚本**（主写 + gen bump 原子）；批量删除走非事务 Pipeline（Cluster 按 slot 路由、跨 slot 自动分组）。世代键推导改为「条目键自带 hash tag 时 `gen:{tag}:<fullKey>`，无 tag 时 `gen:{<fullKey>}`」，与条目键同 slot（此前带 tag Prefix 的 gen 键内层 tag 不同 slot，单键写也会 ErrCrossSlot）。
+  - **P2-1 计数重置碰撞 + 存储放大**：gen bump 由 INCR 计数改为 crypto/rand 16B 十六进制随机 token，比较语义从「代数相等」改「token 相等」——gen 键过期重建不再出现「1==1」假放行；genTTL 48h → 10min（singleflight 30s 回源上界 ×20 余量），短 TTL 高基数缓存不再为每次写续期 48h 键。
+  - **P2-2 TTL 语义分裂**：`cfg.TTL < 0` 构造期 panic（对齐 ratelimit 构造器 fail-fast 先例；0=缺省 24h、正值=缓存时长，负值无合法语义）——此前 Set 静默写永久键、GetOrLoad 回填 PX 负值报 invalid expire time；回填与写脚本的 PX 亚毫秒统一抬到 1ms（对齐 distlock.ttlMillis）。
+  - **升级说明**：gen 键旧形态（自增计数 + 48h；tagged Prefix 下为跨 slot 形态）不迁移、不清理，按各自原 TTL 自然过期，无数据迁移脚本。滚动升级混跑时新读者对旧计数只做不等比对（多放弃、不假放行）；旧版本写者对已切换为 token 的 gen 键执行 INCR 会短暂报整数解析错误（MULTI 内主值 SET 仍生效），建议整批升级。另：Prefix/键含不平衡 `}` 且无有效 hash tag 时无法镜像 Cluster slot，写脚本会被 CROSSSLOT 拒绝（单机/主从不受影响）。
+
 ## [v0.16.12] — 2026-12-04
 
 - fix(distlock): 释放上界退役裸 WithTimeout——Unlock 直连弃子纪律、Semaphore.Release 迁 besteffort.Do（#308，第七轮审计 Lane1 P1；WithoutCancel 保留、deadline 退役——CTE 两态语义一致，fiction 测试翻转真实黑洞形态）；随车 cache.DefaultNullTTL 收编 pkg 单源（#307）+ cachetest 第 11 场景「回填 vs 写后失效」四子交错接入（#316）

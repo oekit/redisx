@@ -42,4 +42,13 @@
 // 回源并覆盖、MGet 缺席；存量旧键首次读到时即自愈，无需升级前 flush。
 // （2026-12-04 深度审计裁决保留：旧写侧 TTL=cfg.TTL 缺省 24h/SetWithTTL
 // 任意值，滚动升级窗口未关闭，本兼容至少保留至 0.18/1.0。）
+//
+// 回填世代守卫（data#357，v0.17.0 审计修订）：GetOrLoad 在 miss 时用单次
+// MGET 取「条目 + 世代键」的同一时刻快照，回填经 Lua 比对随机 token——
+// Source 执行期间的写后失效不会被回填旧值穿越。世代键由 genKey 推导为
+// gen:{<hash-tag>}:<fullKey>（条目键自带 tag）或 gen:{<fullKey>}（无 tag），
+// Cluster 下与条目键同 slot；写路径每键一个「主写 + bump」Lua 脚本，不再
+// 使用 MULTI/TxPipeline。Prefix/键请勿使用不平衡的 '}'（无有效 tag 却含
+// '}' 时无法镜像 slot，Cluster 下写脚本会被 CROSSSLOT 拒绝）。实现细节、
+// genTTL 与升级说明见 generation.go。
 package cache
