@@ -162,8 +162,8 @@ func TestSemaphore_Release_AbandonedZREMDoesNotDeleteNewSession(t *testing.T) {
 
 	// B 用同一 identifier 重新 Acquire：ZSCORE 命中 → 幂等刷新成功并换入
 	// 新 token（修复前这正是被 A 迟到 ZREM 误删的「新会话槽」）。
-	if ok, err := s.Acquire(ctx, "a"); err != nil || !ok {
-		t.Fatalf("re-Acquire a as new session: ok=%v err=%v", ok, err)
+	if got, aerr := s.Acquire(ctx, "a"); aerr != nil || !got {
+		t.Fatalf("re-Acquire a as new session: ok=%v err=%v", got, aerr)
 	}
 	tokenB, ok := s.loadSessionToken("a")
 	if !ok || tokenB == "" || tokenB == tokenA {
@@ -240,8 +240,8 @@ func TestSemaphore_Release_LateStopDoesNotKillNewWatchdog(t *testing.T) {
 	}
 
 	// B 重新 Acquire 同一 identifier：新 token + 新 watchdog（Swap 停旧）。
-	if ok, err := s.Acquire(ctx, "a"); err != nil || !ok {
-		t.Fatalf("re-Acquire a as new session: ok=%v err=%v", ok, err)
+	if got, err := s.Acquire(ctx, "a"); err != nil || !got {
+		t.Fatalf("re-Acquire a as new session: ok=%v err=%v", got, err)
 	}
 	tokenB, ok := s.loadSessionToken("a")
 	if !ok || tokenB == "" || tokenB == tokenA {

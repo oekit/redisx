@@ -9,11 +9,17 @@ import "github.com/redis/go-redis/v9"
 // 返回：1=允许 2=恰好命中配额 0=超限。
 // 首次计数（INCRBY 结果为 1）时设置 EXPIRE 窗口过期，之后不再续期——
 // 这正是"固定窗口"：窗口起点由首个请求决定。
+//
+// P2-8（v0.17.0 深度审计）：首次计数之外，**无 TTL 的存量键也要补 EXPIRE**
+// （TTL < 0，含 -1 无过期与 -2 不存在两种返回）。旧实现只认 current == 1：
+// 键若因历史缺陷/手工写入/EXPIRE 未生效而成为永久键，计数将永久累计、窗口
+// 永不重置，限流退化为「只拦一次」。补 EXPIRE 不改变固定窗口语义——已有
+// TTL 的键（窗口未到期）照旧不续期，只在 TTL 缺失时重建窗口边界。
 const periodLimitLua = `-- to be compatible with aliyun redis, we cannot use ` + "`local key = KEYS[1]`" + ` to reuse the key
 local limit = tonumber(ARGV[1])
 local window = tonumber(ARGV[2])
 local current = redis.call("INCRBY", KEYS[1], 1)
-if current == 1 then
+if current == 1 or redis.call("TTL", KEYS[1]) < 0 then
     redis.call("expire", KEYS[1], window)
 end
 if current < limit then
