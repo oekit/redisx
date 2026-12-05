@@ -1,3 +1,7 @@
+## [v0.19.0] — 2026-12-05
+
+- feat(distlock): v0.19.0 additive（默认行为不变）——Semaphore 新增 `WithSemaphorePrefix(prefix)` 命名空间前缀（有效键 prefix:key，空串/未设置=不加前缀保持 v0.18 键形态；owner 旁路键同源推导；tag 前缀可改善 Cluster 安全性；ErrKeyNotClusterSafe 文案携带有效键）；Lock 新增 `WithRetryJitter(ratio)` 重试间隔抖动（±ratio 均匀抖动，ratio=0 默认无抖动且保持 #178 严格上界行为，ratio>0 单次等待按剩余 timeout 截断；非法 ratio 构造期 panic）。配套 doc.go 选项速查与场景示例。
+
 ## [v0.18.1] — 2026-12-05
 
 - test: 测试硬化波（v0.19.0）——8 个 fuzz/属性目标各 10s 实跑约 1800 万 execs 零缺陷（redisslot 槽位/镜像不变量、snapshotField/decodeEntry、semaphoreOwnerKey、毫秒护栏）；distlock 不稳定测试 time.Sleep 28→6（全仓 47→25），引入退出确认协议 drained 与 tick/lifetime 注入（未导出、零值安全，生产走真实 Ticker/Timer 逐分支不变）替代观察窗猜测；顺带修复旧用例 watchdog 泄漏。附热路径 benchmark 基线（Locker/Semaphore/Cache/PeriodLimit，不设阈值门禁）。无 API/行为变更。
