@@ -7,6 +7,8 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/oekit/redisx/internal/ttl"
 )
 
 // TestRenew_SubMillisecondTTL_KeepsLock 回归测试（#54）：亚毫秒 TTL 的续期
@@ -53,7 +55,7 @@ func TestRenew_SubMillisecondTTL_KeepsLock(t *testing.T) {
 // TestRenewScript_RejectsNonPositiveTTL 回归测试（#54）：Lua 脚本自身**不得**
 // 执行 ≤0 毫秒的 PEXPIRE（那是「删键」）。
 //
-// 这是双保险：即便调用方绕过 ttlMillis 直接传 0，脚本也只返回 0。
+// 这是双保险：即便调用方绕过 ttl.Millis 直接传 0，脚本也只返回 0。
 func TestRenewScript_RejectsNonPositiveTTL(t *testing.T) {
 	mr := miniredis.RunT(t)
 	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -77,8 +79,11 @@ func TestRenewScript_RejectsNonPositiveTTL(t *testing.T) {
 	}
 }
 
-// TestTTLMillis 回归护栏：TTL 量化下限是 1ms，且毫秒值不被截断错。
-func TestTTLMillis(t *testing.T) {
+// TestTTLMillis_SingleSource 是 internal/ttl.Millis 的消费侧契约钉（v0.18.0
+// 单源收编）：distlock 本地的 ttlMillis 已删除，统一走 internal/ttl；本用例
+// 保留为消费侧护栏——ttl.Millis 的下限口径若漂移（亚毫秒 → 0），#54 会回归。
+// 原白盒用例已迁移至 internal/ttl 的 TestMillisClamp。
+func TestTTLMillis_SingleSource(t *testing.T) {
 	cases := []struct {
 		ttl  time.Duration
 		want int64
@@ -91,8 +96,8 @@ func TestTTLMillis(t *testing.T) {
 		{90 * time.Second, 90000},
 	}
 	for _, tc := range cases {
-		if got := ttlMillis(tc.ttl); got != tc.want {
-			t.Errorf("ttlMillis(%v) = %d，期望 %d", tc.ttl, got, tc.want)
+		if got := ttl.Millis(tc.ttl); got != tc.want {
+			t.Errorf("ttl.Millis(%v) = %d，期望 %d", tc.ttl, got, tc.want)
 		}
 	}
 }

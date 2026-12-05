@@ -159,10 +159,52 @@ func stopState(st *lockState) {
 	})
 }
 
+// loadOwnedState 取出 mapKey 当前状态并校验归属：只有 ownerID 与调用方一致
+// 才返回该状态，否则返回 nil（不存在或已易主——调用方不得触碰他人状态）。
+//
+// 这是状态清理的第一步（P2-9）：修复前的 LoadAndDelete 会**无条件取出**
+// 当前值，owner 不匹配时再 LoadOrStore 回填——若窗口期内新会话状态被它自己
+// 的 CompareAndDelete 清掉，旧状态就会被永久回填（sync.Map 残留）。先 Load
+// 再校验归属彻底移除了「取出再回填」路径。
+func loadOwnedState(m *sync.Map, mapKey, ownerID string) *lockState {
+	v, ok := m.Load(mapKey)
+	if !ok {
+		return nil
+	}
+	st, ok := v.(*lockState)
+	if !ok || st.ownerID != ownerID {
+		return nil
+	}
+	return st
+}
+
+// deleteAndStopState 是状态清理的第二步：仅当 st 仍是 map 当前值
+// （CompareAndDelete 以指针身份命中）才停止它并返回 true。窗口期新状态已
+// 换入时返回 false——新续期原样保留，旧状态也不会被回填。
+func deleteAndStopState(m *sync.Map, mapKey string, st *lockState) bool {
+	if !m.CompareAndDelete(mapKey, st) {
+		return false
+	}
+	stopState(st)
+	return true
+}
+
+// stopStateIfOwner 是 RedisLocker.stopRenewState 与 Semaphore.stopAutoRenew
+// 的单源实现：Load（含 owner 校验）→ CompareAndDelete（身份校验）→ stopState。
+// 两步各自与并发换入的状态做比对，任何窗口内被新持有者替换的状态都不会被
+// 停掉，旧状态也不会被回填（P2-9）。返回是否真的停掉了本代状态。
+func stopStateIfOwner(m *sync.Map, mapKey, ownerID string) bool {
+	st := loadOwnedState(m, mapKey, ownerID)
+	if st == nil {
+		return false
+	}
+	return deleteAndStopState(m, mapKey, st)
+}
+
 // renewIntervalFrom 推导自动续期间隔（#159 单源，Locker 与 Semaphore 同口径）：
 // 显式配置（WithRenewInterval / WithSemaphoreRenewInterval）优先；未配置时
 // ttl/2——续期失败的容忍窗口 = 剩余半个 TTL。亚毫秒 TTL 收紧到 1ms 下限，
-// 避免高频 ticker 空转（续期毫秒量化的下限同为 1ms，见 ttlMillis/#54）；
+// 避免高频 ticker 空转（续期毫秒量化的下限同为 1ms，见 internal/ttl.Millis/#54）；
 // 下限只在**由 ttl 推导**时收紧，显式配置不动。推导结果仍非正时兜底 1s
 // （time.NewTicker 对非正间隔会 panic）。
 func renewIntervalFrom(configured, ttl time.Duration) time.Duration {

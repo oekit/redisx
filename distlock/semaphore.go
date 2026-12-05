@@ -16,6 +16,10 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/oekit/pkg/contextx"
+
+	"github.com/oekit/redisx/internal/keyedlock"
+	"github.com/oekit/redisx/internal/redisslot"
+	"github.com/oekit/redisx/internal/ttl"
 )
 
 // 会话纪元（P1-3）：member 仍是 identifier（同一 identifier 幂等刷新/查询的
@@ -31,18 +35,31 @@ import (
 //
 // semaphoreAcquireScript 原子「清过期 → 已持有幂等刷新 → 容量检查 → 占槽」。
 // KEYS[1]=key（ZSET）KEYS[2]=owner hash；
-// ARGV[1]=identifier ARGV[2]=now_ms ARGV[3]=expiry_ms ARGV[4]=max ARGV[5]=token。
+// ARGV[1]=identifier ARGV[2]=now_ms ARGV[3]=expiry_ms ARGV[4]=max ARGV[5]=token
+// ARGV[6]=owner_ttl_ms（owner hash 生存期上限，P2-7）。
 // 已持有（ZSCORE 命中，含已过期但未及清理的陈旧条目——此时槽在容量口径上
 // 已让出，刷新即重新占用自己的空位）直接刷新过期时间并换入本会话 token
 // 返回 1（同一 identifier 的重复 Acquire 即新会话接管）；
-// 否则先按 score 清掉过期槽（同步 HDEL 其 owner 字段，避免 hash 无界残留）
-// 再检查容量，成员集合大小任何时刻都不会超过 max，插入路径全部经过容量检查
-// 或幂等刷新。
+// 否则先按 score 清掉过期槽（同步批量 HDEL 其 owner 字段，避免 hash 无界
+// 残留）再检查容量，成员集合大小任何时刻都不会超过 max，插入路径全部经过
+// 容量检查或幂等刷新。
+//
+// owner hash 的 PEXPIRE（P2-7）：hash 是 ZSET 的旁路索引，不是配额真相的
+// 载体。全体持有者死亡后，ZSET 槽由 score 过期回收，owner 字段却会永久
+// 残留（Cleanup 才按成员 HDEL）——高基数 identifier 下 hash 无界增长。
+// 每次成功 acquire 刷新 hash 生存期（max(2×slotTTL, 1min)，Go 侧算好传入），
+// 活跃持有者每次 acquire/renew 都会续期；全员死亡后 hash 自行过期。
+//
+// 过期清理按批 256：每轮 1 次 ZRANGEBYSCORE + 2 次批量写（P2-6）。此前逐
+// 成员 ZREM/HDEL（每成员 2 次 call）在 1e6 过期成员时会向 Redis 打数百万次
+// 调用、长时间阻塞脚本；批量后 3 call/轮。Lua unpack 的实参上限远高于 256
+// （栈/寄存器约束），256 是安全批量。
 var semaphoreAcquireScript = redis.NewScript(`
 local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if score then
 	redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
 	redis.call('HSET', KEYS[2], ARGV[1], ARGV[5])
+	redis.call('PEXPIRE', KEYS[2], ARGV[6])
 	return 1
 end
 while true do
@@ -50,14 +67,13 @@ while true do
 	if #expired == 0 then
 		break
 	end
-	for i = 1, #expired do
-		redis.call('ZREM', KEYS[1], expired[i])
-		redis.call('HDEL', KEYS[2], expired[i])
-	end
+	redis.call('ZREM', KEYS[1], unpack(expired))
+	redis.call('HDEL', KEYS[2], unpack(expired))
 end
 if redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[4]) then
 	redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
 	redis.call('HSET', KEYS[2], ARGV[1], ARGV[5])
+	redis.call('PEXPIRE', KEYS[2], ARGV[6])
 	return 1
 end
 return 0
@@ -65,9 +81,12 @@ return 0
 
 // semaphoreRenewScript 仅「token 匹配且未过期」的槽可续期。
 // KEYS[1]=key（ZSET）KEYS[2]=owner hash；
-// ARGV[1]=identifier ARGV[2]=now_ms ARGV[3]=expiry_ms ARGV[4]=token。
+// ARGV[1]=identifier ARGV[2]=now_ms ARGV[3]=expiry_ms ARGV[4]=token
+// ARGV[5]=owner_ttl_ms（owner hash 生存期上限，P2-7）。
 // token 不匹配（同 identifier 已被新会话接管）或槽已过期（或已被清理）一律
 // 返回 0：续期不得借旧会话 token 复活他人的槽，也不得把已让出的配额续回来。
+// 续期成功同时刷新 owner hash 的 PEXPIRE：活跃持有者的旁路索引随 renew 续命，
+// 不因 hash 先于槽过期而丢失 token 校验能力（Release 会因此无法 ZREM）。
 var semaphoreRenewScript = redis.NewScript(`
 local owner = redis.call('HGET', KEYS[2], ARGV[1])
 if not owner or owner ~= ARGV[4] then
@@ -76,6 +95,7 @@ end
 local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if score and tonumber(score) > tonumber(ARGV[2]) then
 	redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
+	redis.call('PEXPIRE', KEYS[2], ARGV[5])
 	return 1
 end
 return 0
@@ -83,12 +103,17 @@ return 0
 
 // semaphoreReleaseScript 按会话 token 幂等释放。
 // KEYS[1]=key（ZSET）KEYS[2]=owner hash；ARGV[1]=identifier ARGV[2]=token。
-// 仅当 owner 字段存在且等于本会话 token 才 ZREM（返回删除条数，0 表示槽已
-// 不在）；token 不匹配（槽已易主到同 identifier 的新会话）返回 0 且不触碰
-// 任何状态——视为已释放，幂等成功。旧会话迟到的 ZREM 因此不可能删掉新会话。
+// 返回 -1 表示 owner 字段缺失（hash 被逐出/外部删除，token 无从校验，P2-7）；
+// 0 表示 token 不匹配（槽已易主到同 identifier 的新会话）或槽已不在；>0
+// 为删除的槽数。仅当 owner 字段存在且等于本会话 token 才 ZREM/HDEL——旧会话
+// 迟到的 ZREM 因此不可能删掉新会话。owner 缺失时调用方记 Warn 后按幂等成功
+// 返回：无法校验 token，槽交给 slotTTL 回收（不盲删，避免误删新会话）。
 var semaphoreReleaseScript = redis.NewScript(`
 local owner = redis.call('HGET', KEYS[2], ARGV[1])
-if not owner or owner ~= ARGV[2] then
+if not owner then
+	return -1
+end
+if owner ~= ARGV[2] then
 	return 0
 end
 local removed = redis.call('ZREM', KEYS[1], ARGV[1])
@@ -99,8 +124,10 @@ return removed
 // semaphoreCleanupScript 清理过期槽并同步清掉旁路 owner 字段，返回清理条数。
 // KEYS[1]=key（ZSET）KEYS[2]=owner hash；
 // ARGV[1]=threshold_ms（score <= threshold 视为过期/超宽限）。
-// 分块（每批 256）ZRANGEBYSCORE → ZREM/HDEL：一次拉全量过期成员会在 Lua
-// 侧构造无界数组，分块把脚本内存压到常量级。
+// 分块（每批 256）ZRANGEBYSCORE → 批量 ZREM/HDEL（P2-6）：一次拉全量过期
+// 成员会在 Lua 侧构造无界数组；逐成员写则让调用次数随成员数线性放大
+// （1e6 成员 ≈ 2e6 次 redis.call，长时间阻塞 Redis）。批量后 3 call/轮，
+// 内存与调用次数都只与批数相关；256 远离 unpack 实参上限，安全。
 var semaphoreCleanupScript = redis.NewScript(`
 local removed = 0
 while true do
@@ -108,11 +135,9 @@ while true do
 	if #expired == 0 then
 		break
 	end
-	for i = 1, #expired do
-		redis.call('ZREM', KEYS[1], expired[i])
-		redis.call('HDEL', KEYS[2], expired[i])
-		removed = removed + 1
-	end
+	redis.call('ZREM', KEYS[1], unpack(expired))
+	redis.call('HDEL', KEYS[2], unpack(expired))
+	removed = removed + #expired
 end
 return removed
 `)
@@ -123,9 +148,10 @@ return removed
 //     ":owner"；首个 tag 未变，slot 不变；
 //   - 无 tag 且不含 '}' → 包成 "{key}:owner"，tag 内容恰为完整 key，
 //     slot = CRC16(key)，与裸 key 的原 slot 相同；
-//   - 无 tag 但含 '}'（病态键，如 "a}b"）→ 无法构造同 slot 键，退化为
-//     普通后缀：单机/哨兵/主从语义不受影响，Redis Cluster 下多键脚本会
-//     CROSSSLOT——此类 key 不支持集群部署（文档已注明）。
+//   - 无 tag 但含 '}'（病态键，如 "a}b"、"sem{}"）→ 无法构造同 slot 键，
+//     退化为普通后缀：单机/哨兵/主从语义不受影响；分片客户端下由
+//     [Semaphore.validate] 的 [redisslot.SameSlot] 实算校验拦截，返回
+//     [ErrKeyNotClusterSafe]（P1-1/P2-11：不再把 CROSSSLOT 留给服务端）。
 func semaphoreOwnerKey(key string) string {
 	if i := strings.IndexByte(key, '{'); i >= 0 {
 		if j := strings.IndexByte(key[i+1:], '}'); j > 0 {
@@ -143,10 +169,40 @@ func (s *Semaphore) semaphoreKeys() []string {
 	return []string{s.key, semaphoreOwnerKey(s.key)}
 }
 
+// ownerTTL 返回 owner 旁路 hash 的 PEXPIRE 生存期上限：max(2×slotTTL, 1min)
+// （P2-7）。hash 是旁路索引而非配额真相：全体持有者死亡后不应永久残留；
+// 活跃持有者每次 acquire/renew 刷新它，2×slotTTL 给续期失败重试留出余量，
+// 1min 下限避免极短 slotTTL 下 hash 先于槽过期（Release 会失去 token 校验
+// 依据、只能等 slotTTL 回收）。
+func (s *Semaphore) ownerTTL() time.Duration {
+	d := 2 * s.slotTTL
+	if d < time.Minute {
+		d = time.Minute
+	}
+	return d
+}
+
+// checkClusterSafeKeys 在分片客户端下实算主 ZSET 与 owner 旁路键的 slot：
+// 不同槽即返回 [ErrKeyNotClusterSafe]（含键形态提示与修法）。单机/哨兵
+// （[redisslot.IsSharded] 为 false）直接放行，不改变既有语义。
+func (s *Semaphore) checkClusterSafeKeys() error {
+	if !redisslot.IsSharded(s.client) {
+		return nil
+	}
+	keys := s.semaphoreKeys()
+	if redisslot.SameSlot(keys...) {
+		return nil
+	}
+	return errors.Wrapf(ErrKeyNotClusterSafe,
+		"distlock: semaphore key %q (owner key %q) is not cluster-safe: key 含 '}' 且无有效 {tag}，Cluster 下无法与 owner 键同 slot；请改用带非空 tag 或不含 '}' 的 key",
+		s.key, keys[1])
+}
+
 // releaseTimeout 是 Semaphore.Release 弃子限时（besteffort.Do）的墙钟上界。
 //
-// 口径对齐 pkg/distlock.ReleaseTimeout（3s，单源在 pkg/distlock/withlock.go
-// ReleaseUncancelable）：context.WithoutCancel 只剥离调用方的取消信号
+// 口径直接取 pkg/distlock.ReleaseTimeout（3s，单源在 pkg/distlock/withlock.go
+// ReleaseUncancelable，v0.18.0 收编——不再在本包手写 3s 常量）：
+// context.WithoutCancel 只剥离调用方的取消信号
 // （连同 deadline），裸 WithoutCancel 的 ZREM 在网络半开/慢盘下只剩底层
 // socket ReadTimeout 兜底——真实墙钟上界由弃子限时补回（redisx#296 基准
 // 裁决：裸 WithTimeout 对 go-redis 默认配置（CTE=false）是虚构的，打不断
@@ -154,8 +210,33 @@ func (s *Semaphore) semaphoreKeys() []string {
 // besteffort.ErrTimeout（不走 context.DeadlineExceeded），命令后台继续至
 // 自然完成。Locker.Unlock 的释放纪律由 pkg ReleaseUncancelable 单源承担
 // （WithLock 链路），本变量只参与 Semaphore 释放路径。
-// 包内 var 而非 const：测试可注入更短上界。
-var releaseTimeout = 3 * time.Second
+// 包内 var 而非 const：测试可注入更短上界（值本身单源 pkgdistlock）。
+var releaseTimeout = pkgdistlock.ReleaseTimeout
+
+// acquireStripes 把「Acquire 的脚本执行 + beginSession」按 (信号量 key,
+// identifier) 串行化（P1-2）：两步分别由 Redis 与进程定序；同 identifier 的
+// 两次并发 Acquire 若执行序与调度序相反，会出现「Redis 最后写 t2、本地登记
+// t1」的跨代错位——本地 watchdog 拿 t1 续期失败，误触发 onSlotLost 并清掉
+// 唯一 token，槽无人续期到 slotTTL。条带锁保证同 identifier 的 Acquire 在
+// 本进程内完成「换 token + 换 watchdog」后才轮到下一次。
+//
+// 跨进程同 identifier 并发 Acquire 不在支持面：identifier 契约要求全局唯一
+// （见 [Semaphore.Acquire] 文档）。条带碰撞只降低并发度，不影响正确性。
+var acquireStripes keyedlock.Striped
+
+// ErrKeyNotClusterSafe 表示 Semaphore 的 key 在分片客户端（Redis Cluster /
+// Ring）下无法构造出与主 ZSET 同 slot 的 owner 旁路键（P1-1/P2-11）。
+//
+// 触发形态：key 含 '}' 且没有有效的非空 {tag}（如 "sem{}"、"a}b"）。Redis
+// 对空 tag "{}" 与无闭合 '{' 一律回退整键哈希，而 [semaphoreOwnerKey] 只能
+// 对这类 key 追加 ":owner" 后缀——两键 CRC16 槽位通常不同，多键 Lua 脚本
+// 在 Cluster 上直接 CROSSSLOT。此前该形态是「未定义行为」（错误取决于服务
+// 端），现在在发命令前就返回本哨兵。
+//
+// 单机/哨兵/主从不受影响（非分片客户端不做同 slot 校验）；Ring 被保守地
+// 按分片形态处理（见 [redisslot.IsSharded]）。修复方式：改用带非空 hash-tag
+// 的 key（如 "{app}:sem"，全脚本键共享 tag）或不含 '}' 的 key。
+var ErrKeyNotClusterSafe = errors.New("distlock: semaphore key is not cluster-safe")
 
 // semaphoreSession 是本实例最近一次成功 Acquire 建立的会话记录（P1-3）。
 // token 是会话令牌，Release/Renew 在发起时从这里**同步**取值——不经网络，
@@ -194,6 +275,22 @@ func newSemaphoreToken() (string, error) {
 // （[semaphoreOwnerKey]，identifier → token）并由各脚本校验。Release/Renew
 // 只对 token 匹配的槽生效：弃子到点后仍在后台续跑的 ZREM、迟到的旧会话
 // watchdog 都不可能误删/误停同 identifier 的新会话。
+//
+// 键形态（Cluster，P1-1/P2-11）：主 ZSET 与 owner 旁路 hash 由同一多键 Lua
+// 脚本访问，分片客户端要求同 slot。key 含**非空** hash-tag（如
+// "quota:{git-sync}"）或不含 '}' 时旁路键可精确镜像同 slot；空 tag "sem{}"
+// 或含 '}' 无有效 tag（"a}b"）无法镜像，分片客户端下在发命令前返回
+// [ErrKeyNotClusterSafe]（单机/哨兵/主从不受影响）。
+//
+// identifier 契约：必须**全局唯一**（推荐「实例 ID:任务 ID」）。Release/Renew
+// 只作用于本实例 Acquire 建立的会话（无本地会话时 Release 是幂等 no-op，
+// Renew 返 false）；不支持凭 identifier 跨进程代释放，跨进程同 identifier
+// 并发 Acquire 也不在支持面（无法区分代际）。
+//
+// owner hash 的生存期（P2-7）：它是槽的旁路索引，不是配额真相的载体；
+// TTL = max(2×slotTTL, 1min)，每次 acquire/renew 刷新，全体持有者死亡后
+// 自行过期，不随高基数 identifier 无界增长。hash 被逐出/外部删除时 Release
+// 记 Warn 后仍按幂等成功返回 nil（槽由 slotTTL 回收，不盲删）。
 //
 // 可选自动续期（[WithSemaphoreAutoRenew]，#126，与 RedisLocker 的
 // WithAutoRenew 家族同构）：Acquire 成功后 watchdog 按 slotTTL/2（缺省推导）
@@ -343,12 +440,20 @@ func (s *Semaphore) validate() error {
 	if s.slotTTL <= 0 {
 		return errors.Newf("distlock: semaphore slotTTL must be positive, got %v", s.slotTTL)
 	}
-	return nil
+	// 分片客户端下多键脚本要求主键与 owner 旁路键同 slot（P1-1/P2-11）：
+	// 病态 key 形态在发命令前拒绝，不留 CROSSSLOT 给服务端。
+	return s.checkClusterSafeKeys()
 }
 
 // Acquire 尝试占一个槽（非阻塞）。
 // identifier 为持有者身份（如「实例 ID:任务 ID」），同一 identifier 重复
 // Acquire 是幂等刷新（不占两个槽）。
+//
+// **identifier 必须全局唯一**：会话 token 按 identifier 绑定，Release/Renew
+// 只作用于本实例 Acquire 建立的会话。两个独立进程/实例刻意复用同一
+// identifier 时无法区分代际（跨进程同 identifier 并发 Acquire 不在支持面，
+// 进程内条带锁也只能串行化本进程的调用）——调用方应使用「实例 ID:任务 ID」
+// 之类全局唯一取值。
 //
 // 每次成功 Acquire 建立**新会话**：生成随机会话 token 绑定到旁路 owner hash，
 // 并登记到本实例的会话表。旧会话的 watchdog 被安全停掉；旧会话此后任何迟到
@@ -358,6 +463,10 @@ func (s *Semaphore) validate() error {
 // 无需外部 watchdog。启用 [WithSemaphoreAutoRenew] 时，占槽成功即启动自动
 // 续期 watchdog（同一 identifier 重复 Acquire 会重启 watchdog，旧 goroutine
 // 被安全停掉）。
+//
+// 并发定序（P1-2）：脚本执行与 beginSession 在同一把进程内条带锁内完成，
+// 同 identifier 的并发 Acquire 不会出现「Redis 最后写 t2、本地登记 t1」的
+// 跨代错位（观察者最终看到的本地 token 与 Redis owner 一致）。
 func (s *Semaphore) Acquire(ctx context.Context, identifier string) (bool, error) {
 	ctx = contextx.OrBackground(ctx)
 	if identifier == "" {
@@ -370,9 +479,16 @@ func (s *Semaphore) Acquire(ctx context.Context, identifier string) (bool, error
 	if err != nil {
 		return false, errors.Wrapf(err, "redis semaphore acquire failed: generate session token")
 	}
+	// P1-2：脚本（Redis 定序）与 beginSession（进程定序）必须作为整体串行，
+	// 否则同 identifier 的两次并发 Acquire 可能交错出「Redis 写 t2、本地记
+	// t1」——t1 的 watchdog 续期失败会误报 onSlotLost 并清掉唯一 token。
+	unlock := acquireStripes.Lock(s.key + "\x00" + identifier)
+	defer unlock()
+
 	now := s.now()
 	ok, err := semaphoreAcquireScript.Run(ctx, s.client, s.semaphoreKeys(),
-		identifier, now.UnixMilli(), now.Add(s.slotTTL).UnixMilli(), s.max, token).Int()
+		identifier, now.UnixMilli(), now.Add(s.slotTTL).UnixMilli(), s.max, token,
+		ttl.Millis(s.ownerTTL())).Int()
 	if err != nil {
 		return false, errors.Wrapf(err, "redis semaphore acquire failed")
 	}
@@ -412,7 +528,8 @@ func (s *Semaphore) Renew(ctx context.Context, identifier string) (bool, error) 
 func (s *Semaphore) renewSlot(ctx context.Context, identifier, token string) (bool, error) {
 	now := s.now()
 	ok, err := semaphoreRenewScript.Run(ctx, s.client, s.semaphoreKeys(),
-		identifier, now.UnixMilli(), now.Add(s.slotTTL).UnixMilli(), token).Int()
+		identifier, now.UnixMilli(), now.Add(s.slotTTL).UnixMilli(), token,
+		ttl.Millis(s.ownerTTL())).Int()
 	if err != nil {
 		return false, errors.Wrapf(err, "redis semaphore renew failed")
 	}
@@ -433,6 +550,10 @@ func (s *Semaphore) renewSlot(ctx context.Context, identifier, token string) (bo
 // identifier 已被新会话接管的槽原样保留。无本实例会话（从未 Acquire/已释放/
 // 新构造的实例）时返回 nil 且不触碰 Redis——凭 identifier 跨实例代释放不再
 // 支持（token 无从校验，放行即重新引入误删新会话的竞态）。
+//
+// owner hash 缺失时（被逐出/外部删除/整体 TTL 到期，P2-7）：owner 字段不存在
+// 意味着 token 无从校验，不盲删 ZSET 槽（同 identifier 可能已有新会话），
+// 记 Warn 后仍返回 nil（幂等语义不变），槽由 slotTTL 到期后回收。
 //
 // 与自动续期 watchdog 的时序（#126，对齐 Locker.Unlock 的 #115 口径）：
 // 释放（网络）先行、watchdog 后停——释放结果明确（nil，含幂等未持有）才停；
@@ -465,12 +586,25 @@ func (s *Semaphore) Release(ctx context.Context, identifier string) error {
 	// ctx 会让 go-redis 在发包前返回 context.Canceled），besteffort.Do 再给
 	// 真实墙钟上界：到点返回 TimeoutError 时 ZREM 已在后台继续，之后没有
 	// 任何 deadline 会打断它。
+	var removed int64
 	err := besteffort.Do(context.WithoutCancel(ctx), releaseTimeout, "distlock.semaphore-release", func(uctx context.Context) error {
-		_, err := semaphoreReleaseScript.Run(uctx, s.client, s.semaphoreKeys(), identifier, token).Result()
-		return err
+		n, err := semaphoreReleaseScript.Run(uctx, s.client, s.semaphoreKeys(), identifier, token).Int64()
+		if err != nil {
+			return err
+		}
+		removed = n
+		return nil
 	})
 	if err != nil {
 		return errors.Wrapf(err, "redis semaphore release failed")
+	}
+	// 脚本返回 -1：owner hash 缺失（被逐出/外部删除/已整体过期），token
+	// 无从校验（P2-7）。按幂等成功返回（槽位语义不变），但记 Warn 让运维
+	// 看到「本次释放没有删掉 ZSET 槽」——槽由 slotTTL 到期后由后续
+	// Acquire/Cleanup 回收，不盲删以免误伤同 identifier 的新会话。
+	if removed < 0 {
+		s.logr().Warn("semaphore release: owner hash 缺失，token 无法校验，槽由 slotTTL 回收",
+			"key", s.key, "identifier", identifier)
 	}
 	// 结果明确（含脚本 token 不匹配返回 0）：本代会话到此结束，清本地 token
 	// 并停本代 watchdog（token 比对，新会话状态原样保留）。
@@ -539,7 +673,13 @@ func (s *Semaphore) startAutoRenew(identifier, token string) {
 		// Renew 返回 (false, nil)：槽位已丢失（过期回收/已被 Release/配额被
 		// 他人接管）——「以为自己还占着配额」是静默脑裂形态（#126），调用方
 		// 应重新 Acquire。
-		s.endSession(identifier, token)
+		//
+		// 仅当本地 token 仍是本代（endSession 命中）才告警/回调（P1-2）：
+		// 同 identifier 已被新会话接管时，旧 watchdog 的续期失败是预期内的
+		// 正常退出，不是槽位丢失——误报会让应用误停新会话的工作。
+		if !s.endSession(identifier, token) {
+			return
+		}
 		s.logr().Warn("auto renew failed: semaphore slot lost or recycled",
 			"key", s.key, "identifier", identifier)
 		if s.onSlotLost != nil {
@@ -547,7 +687,11 @@ func (s *Semaphore) startAutoRenew(identifier, token string) {
 		}
 	}
 	w.onGaveUp = func(maxLifetime time.Duration) {
-		s.endSession(identifier, token)
+		// 同 onLost：只有本代 token 仍是当前会话时才告警/回调；被新会话接管
+		// 的旧 watchdog 放弃续期不构成「本代丢槽」。
+		if !s.endSession(identifier, token) {
+			return
+		}
 		s.logr().Warn("auto renew exceeded max lifetime, giving up slot",
 			"key", s.key, "identifier", identifier, "max_lifetime", maxLifetime)
 		if s.onSlotLost != nil {
@@ -558,21 +702,16 @@ func (s *Semaphore) startAutoRenew(identifier, token string) {
 }
 
 // stopAutoRenew 停掉 identifier 对应的续期 watchdog，但仅当状态仍是**本代会话**
-// （state.ownerID == token）时。LoadAndDelete 后比对、不匹配原样回填
-// （LoadOrStore 保证不覆盖窗口期换入的第三个状态），与 RedisLocker 的
-// stopRenewState 同一形态（P1-3 交错二）：A 的 Release 在 ZREM 完成后迟到
-// 执行到这里时，同 identifier 的新会话 B 已换入自己的 watchdog——token 不
-// 匹配则 B 的状态原样保留，B 不会「以为占着配额但 watchdog 已被停掉」而在
-// slotTTL 后静默过期。
+// （state.ownerID == token）时。
+//
+// 实现（P2-9，单源 [stopStateIfOwner]）：Load 后先校验 ownerID，再
+// CompareAndDelete（只有仍是同一状态对象才删）并停止。与 RedisLocker 的
+// stopRenewState 同一份实现：A 的 Release 在 ZREM 完成后迟到执行到这里时，
+// 同 identifier 的新会话 B 已换入自己的 watchdog——ownerID 不匹配则 B 的
+// 状态原样保留，B 不会「以为占着配额但 watchdog 已被停掉」而在 slotTTL 后
+// 静默过期；窗口期换入/清理的第三个状态也不会被旧状态回填覆盖或残留。
 func (s *Semaphore) stopAutoRenew(identifier, token string) {
-	if v, ok := s.sessions.LoadAndDelete(identifier); ok {
-		cur := v.(*lockState)
-		if cur.ownerID == token {
-			stopState(cur)
-		} else {
-			s.sessions.LoadOrStore(identifier, cur)
-		}
-	}
+	stopStateIfOwner(&s.sessions, identifier, token)
 }
 
 // beginSession 登记本代会话 token 并按需启动 watchdog：同一把锁内完成
@@ -605,14 +744,18 @@ func (s *Semaphore) loadSessionToken(identifier string) (string, bool) {
 	return ent.token, true
 }
 
-// endSession 结束 identifier 的本代会话：仅当表中 token 仍是本代才删——窗口
-// 期新会话已换入自己的 token 时原样保留（对齐 RedisLocker 的状态回填纪律）。
-func (s *Semaphore) endSession(identifier, token string) {
+// endSession 结束 identifier 的本代会话：仅当表中 token 仍是本代才删并返回
+// true——窗口期新会话已换入自己的 token 时原样保留并返回 false（对齐
+// RedisLocker 的状态回填纪律）。返回值供 watchdog 判定「本次退出是否真的是
+// 本代丢槽」：被新会话接管时旧 watchdog 的退出属正常，不应记 Warn/触发回调。
+func (s *Semaphore) endSession(identifier, token string) bool {
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
 	if ent, ok := s.sessionTokens[identifier]; ok && ent.token == token {
 		delete(s.sessionTokens, identifier)
+		return true
 	}
+	return false
 }
 
 // touchSession 在续期成功后刷新本地过期点：防止清扫把仍在续期的会话 token

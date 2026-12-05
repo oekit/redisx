@@ -24,11 +24,13 @@ func crc16XMODEM(buf string) uint16 {
 }
 
 // clusterSlot 按官方 hash-tag 规则求 slot：取完整 key 里**首个** '{' 与其后
-// 首个 '}' 之间的内容（不存在成对花括号则用完整 key），对 CRC16 取模 16384。
-// 与 issue #119 的实测（lockout:user:42 → 5580 等三个键两两不同槽）同一算法。
+// 首个 '}' 之间的内容（不存在成对花括号**或 tag 为空** "{}" 时用完整 key），
+// 对 CRC16 取模 16384。与 issue #119 的实测（lockout:user:42 → 5580 等三个键
+// 两两不同槽）同一算法。空 tag 回退整键哈希是 Redis cluster spec 的行为，
+// 此前 end>=0 会把 "sem{}" 算成 CRC16("")=0，与真实 Redis 槽位不符。
 func clusterSlot(key string) uint16 {
 	if start := indexOfByte(key, '{'); start >= 0 {
-		if end := indexOfByte(key[start+1:], '}'); end >= 0 {
+		if end := indexOfByte(key[start+1:], '}'); end > 0 {
 			return crc16XMODEM(key[start+1:start+1+end]) % 16384
 		}
 	}
@@ -42,6 +44,22 @@ func indexOfByte(s string, b byte) int {
 		}
 	}
 	return -1
+}
+
+// TestClusterSlot_EmptyTagFallback 钉住 Redis cluster spec 的「空 tag 回退
+// 整键哈希」：`sem{}` 的首个 '{' 与 '}' 之间为空，必须按完整 key 计算，而
+// 不是 CRC16("") = 0。此前 helper 的 end>=0 判断会把空 tag 当成有效 tag，
+// 令键形态判定的前提失真（P1-1/P2-11 的 slot 校验依赖同一语义）。
+func TestClusterSlot_EmptyTagFallback(t *testing.T) {
+	for _, key := range []string{"sem{}", "{}x"} {
+		want := crc16XMODEM(key) % 16384
+		if got := clusterSlot(key); got != want {
+			t.Fatalf("clusterSlot(%q) = %d, want whole-key hash %d (empty tag must fall back)", key, got, want)
+		}
+	}
+	if got := clusterSlot("sem{}"); got == 0 {
+		t.Fatal("empty tag must not degrade to CRC16(\"\") = 0 (Redis hashes the whole key)")
+	}
 }
 
 // TestLockout_KeysShareClusterSlot 回归（#119）：Lockout 三键（失败窗口/

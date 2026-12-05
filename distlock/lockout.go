@@ -8,6 +8,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/oekit/pkg/contextx"
+
+	"github.com/oekit/redisx/internal/ttl"
 )
 
 // lockoutFailScript 原子「窗口修剪 → 记失败 → 达阈值置锁定标记」。
@@ -151,7 +153,7 @@ func (l *Lockout) validate() error {
 // Fail 记一次失败事件，返回当前窗口内的失败计数（达阈值时已完成锁定置位，
 // locked 状态经 Check 查询）。Redis 故障返回 error。
 //
-// Window/Penalty 传参走 ttlMillis（毫秒下限 1ms，#93）：Window < 1ms 时
+// Window/Penalty 传参走 ttl.Millis（internal/ttl 单源，毫秒下限 1ms，#93）：Window < 1ms 时
 // Milliseconds() 截断为 0，而 `PEXPIRE key 0` 在 Redis 语义是立即删键——
 // 失败计数每次写完即蒸发，防爆破锁永不触发（与续期 TTL 的 #54 同族护栏）。
 func (l *Lockout) Fail(ctx context.Context, key string) (int64, error) {
@@ -175,8 +177,8 @@ func (l *Lockout) Fail(ctx context.Context, key string) (int64, error) {
 //   - remain = 锁定标记 PTTL（未锁定/已到期为 0）。
 func (l *Lockout) failState(ctx context.Context, key string) (count int64, locked, newlyLocked bool, remain time.Duration, err error) {
 	res, err := lockoutFailScript.Run(ctx, l.client, l.keys(key),
-		l.now().UnixMilli(), ttlMillis(l.cfg.Window), l.cfg.Threshold,
-		ttlMillis(l.cfg.Penalty)).Result()
+		l.now().UnixMilli(), ttl.Millis(l.cfg.Window), l.cfg.Threshold,
+		ttl.Millis(l.cfg.Penalty)).Result()
 	if err != nil {
 		return 0, false, false, 0, errors.Wrapf(err, "redis lockout fail failed")
 	}

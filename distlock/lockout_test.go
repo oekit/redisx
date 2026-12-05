@@ -198,8 +198,9 @@ func TestLockout_KeyIsolation(t *testing.T) {
 
 // TestLockout_SubMillisecondWindowPenalty 回归（#93）：Window/Penalty < 1ms 时
 // Milliseconds() 截断为 0，`PEXPIRE key 0` 在 Redis 语义是立即删键——失败
-// 计数每次写完即蒸发（Fail 恒返回 0），防爆破锁永不触发。传参走 ttlMillis
-// （下限 1ms）后：计数正常累积、达阈值锁定、惩罚 1ms 后正常解除。
+// 计数每次写完即蒸发（Fail 恒返回 0），防爆破锁永不触发。传参走
+// internal/ttl.Millis（下限 1ms）后：计数正常累积、达阈值锁定、惩罚 1ms 后
+// 正常解除。
 func TestLockout_SubMillisecondWindowPenalty(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := &lockoutClock{nowFn: func() time.Time { return now }}

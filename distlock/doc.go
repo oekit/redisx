@@ -30,7 +30,8 @@
 //   - Semaphore 分布式信号量——ZSET 槽位配额（同一时刻 N 个持有者），
 //     持有者崩溃后槽位 slotTTL 过期自愈；可选自动续期 watchdog
 //     （WithSemaphoreAutoRenew，#126，与 Lock 的续期家族同构：间隔缺省
-//     slotTTL/2、MaxAutoRenew 安全网、Release 即停）
+//     slotTTL/2、MaxAutoRenew 安全网、Release 即停）；Cluster 下 key 形态
+//     实算同 slot 校验（病态键返回 ErrKeyNotClusterSafe）
 //   - BruteForceGuard 防爆破锁对组合口（#128）：分布式 Lockout + 进程内
 //     降级实现（concurrency/ratelimit.Lockout）+ Redis 故障时的双实现
 //     路由，阈值/窗口/锁定时长库内同源，Fail/Check/Reset 对外统一
@@ -163,6 +164,24 @@
 //	    return ErrSlotLost // 槽已过期回收/配额被接管，重新 Acquire
 //	}
 //
+// Semaphore 的 key / identifier 契约（v0.18.0 硬化）：
+//
+//   - key 形态与 Cluster：主 ZSET 与 owner 旁路 hash 由同一多键 Lua 脚本
+//     访问，Redis Cluster 要求同 slot。key 含**非空** hash-tag（如
+//     "quota:{git-sync}"）或不含 '}' 时，旁路键可精确镜像同 slot；空 tag
+//     "sem{}" 或含 '}' 无有效 tag（"a}b"）在分片客户端（Cluster/Ring）上
+//     会在发命令前返回 [ErrKeyNotClusterSafe]（单机/哨兵/主从不受影响）。
+//     推荐 "quota:{业务名}" 形态。
+//   - identifier 必须**全局唯一**（推荐「实例 ID:任务 ID」）：会话 token 按
+//     identifier 绑定，Release/Renew 只作用于本实例 Acquire 建立的会话；
+//     无本地会话时 Release 是幂等 no-op。不支持凭 identifier 跨进程代释放
+//     （token 无从校验，放行会重新引入误删新会话的竞态），跨进程同
+//     identifier 并发 Acquire 也不在支持面。
+//   - owner hash 是槽的旁路索引（identifier → 会话 token），TTL =
+//     max(2×slotTTL, 1min)，每次 acquire/renew 刷新；全体持有者死亡后自行
+//     过期，不随高基数 identifier 无界增长。若 hash 被逐出/外部删除，
+//     Release 记 Warn 后仍按幂等成功返回，槽由 slotTTL 回收。
+//
 // 场景六：登录防爆破（BruteForceGuard 防爆破锁对，#128）
 //
 // 分布式 Lockout（跨实例共享计数）+ 进程内降级实现的一等组合口，阈值/
@@ -199,7 +218,11 @@
 //   - [ErrLockNotHeld]：Unlock 时锁不存在或已易主（#115，本次未删任何锁，
 //     调用方不得继续假装持有）——与 [Renew] 返回 (false, nil) 的「锁已丢失」
 //     同一语义（redisx#174 补列）：收到任一形态即说明自己已不再持有锁，
-//     **不得继续在临界区内工作**（继续执行会与新持有者并发）
+//     **不得继续在临界区内工作**（继续执行会与新持有者并发）。重试 Unlock
+//     返回本哨兵可能表示上一次已成功释放（结果未决时的重试属幂等成功，
+//     不是新故障，E4）
+//   - [ErrKeyNotClusterSafe]：Semaphore 的 key 在分片客户端下无法与 owner
+//     旁路键同 slot（空 tag "sem{}" / 含 '}' 无有效 tag），发命令前拒绝
 //
 // 其他错误表示 Redis 通信问题，应记录日志并适当处理。
 //
