@@ -2,6 +2,7 @@ package redisx
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -237,5 +238,115 @@ func TestBloomFilter_Info_ErrorPropagates(t *testing.T) {
 	})
 	if _, err := bf.Info(ctx); err == nil {
 		t.Fatal("Info 通信失败必须上抛 error")
+	}
+}
+
+// TestNewBloomFilter_InvalidParams 构造期参数校验（审计 E7）：容量非正、
+// 误判率不在 (0,1)、key 为空都属编程错误，构造期返回 error 且**不发起
+// 任何 Redis 命令**——参数错误不应延迟到 BF.RESERVE 的版本相关报错里。
+func TestNewBloomFilter_InvalidParams(t *testing.T) {
+	cases := []struct {
+		name      string
+		prefix    string
+		key       string
+		errorRate float64
+		capacity  int64
+	}{
+		{"zero capacity", "", "bf:x", 0.01, 0},
+		{"negative capacity", "", "bf:x", 0.01, -1},
+		{"zero error rate", "", "bf:x", 0, 100},
+		{"one error rate", "", "bf:x", 1, 100},
+		{"negative error rate", "", "bf:x", -0.01, 100},
+		{"error rate above one", "", "bf:x", 1.5, 100},
+		{"NaN error rate", "", "bf:x", math.NaN(), 100},
+		{"empty key", "", "", 0.01, 100},
+		// 空 key + 非空 Prefix 会落到共享的 "prefix:" 裸键：必须同样拒绝。
+		{"empty key with prefix", "pfx", "", 0.01, 100},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := NewClientFromClient(&fakeBloomClient{doFn: func(_ context.Context, _ ...any) *redis.Cmd {
+				calls++
+				t.Fatalf("invalid params must be rejected before any Redis command")
+				return redis.NewCmd(context.Background())
+			}}, WithPrefix(tc.prefix))
+
+			bf, err := c.NewBloomFilter(context.Background(), tc.key, tc.errorRate, tc.capacity)
+			if err == nil {
+				t.Fatal("invalid params must return an error")
+			}
+			if bf != nil {
+				t.Fatalf("error path must not return a filter, got %+v", bf)
+			}
+			if calls != 0 {
+				t.Fatalf("invalid params must not reach Redis, got %d commands", calls)
+			}
+		})
+	}
+}
+
+// TestNewBloomFilter_ValidMinimalParams 合法最小参数（capacity=1、
+// errorRate=0.01）通过校验并构造出可用句柄：RESERVE 收到前缀后的完整键，
+// 随后 Add 走同一条 Do 通道。miniredis 不实现 RedisBloom（见下条用例），
+// 成功路径只能经桩钉住。
+func TestNewBloomFilter_ValidMinimalParams(t *testing.T) {
+	ctx := context.Background()
+	var reserveArgs []any
+	c := NewClientFromClient(&fakeBloomClient{doFn: func(ctx context.Context, args ...any) *redis.Cmd {
+		cmd := redis.NewCmd(ctx)
+		switch args[0] {
+		case "BF.RESERVE":
+			reserveArgs = args
+			cmd.SetVal("OK")
+		case "BF.ADD":
+			cmd.SetVal(int64(1))
+		default:
+			t.Fatalf("unexpected command %v", args[0])
+		}
+		return cmd
+	}}, WithPrefix("pfx"))
+
+	bf, err := c.NewBloomFilter(ctx, "k", 0.01, 1)
+	if err != nil {
+		t.Fatalf("valid minimal params must be accepted: %v", err)
+	}
+	if bf == nil {
+		t.Fatal("valid params must return a filter handle")
+	}
+	if len(reserveArgs) != 4 || reserveArgs[0] != "BF.RESERVE" || reserveArgs[1] != "pfx:k" ||
+		reserveArgs[2] != 0.01 || reserveArgs[3] != int64(1) {
+		t.Fatalf("BF.RESERVE args = %v, want [BF.RESERVE pfx:k 0.01 1]", reserveArgs)
+	}
+	if added, err := bf.Add(ctx, "item"); err != nil || !added {
+		t.Fatalf("Add on valid minimal filter = (%v, %v), want (true, nil)", added, err)
+	}
+}
+
+// TestNewBloomFilter_ValidMinimalParams_MiniRedis 合法最小参数不会被构造期
+// 校验误拒：miniredis 不实现 BF.* 模块命令，参数合法时请求会真的下发到
+// 「服务器」并沿既有 #112 路径返回包装后的 RESERVE 错误（"create bloom
+// filter"），而不是任何参数校验错误。
+func TestNewBloomFilter_ValidMinimalParams_MiniRedis(t *testing.T) {
+	c, _ := newTestClient(t, "pfx")
+
+	bf, err := c.NewBloomFilter(context.Background(), "k", 0.01, 1)
+	if err == nil {
+		// 若 miniredis 未来实现 RedisBloom，本用例自动转成成功断言。
+		if bf == nil {
+			t.Fatal("nil error must come with a filter handle")
+		}
+		return
+	}
+	if bf != nil {
+		t.Fatal("error path must not return a filter handle")
+	}
+	if !strings.Contains(err.Error(), "create bloom filter") {
+		t.Fatalf("valid params must fail at RESERVE (module missing), got: %v", err)
+	}
+	for _, marker := range []string{"must be positive", "must be in (0,1)", "must not be empty"} {
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("valid params must not be rejected by constructor validation: %v", err)
+		}
 	}
 }
