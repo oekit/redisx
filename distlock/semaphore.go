@@ -164,9 +164,31 @@ func semaphoreOwnerKey(key string) string {
 	return key + ":owner"
 }
 
+// fullKey 返回本信号量的**有效** Redis 主键（v0.19.0，
+// [WithSemaphorePrefix]）：
+//
+//	prefix == "" ? key : prefix + ":" + key
+//
+// 空串/未设置 = 不加前缀，保持 v0.18 行为。与 RedisLocker 的
+// [WithPrefix] 不同，后者对空串仍会拼出 ":key"（历史怪癖，为兼容保留）；
+// 本选项把空串定义为「无命名空间」，不产生前导冒号。
+//
+// 全部键（主 ZSET、owner 旁路 hash）与所有 Lua 脚本统一经本方法取有效键：
+// owner 键由有效键推导，同 slot 判定与实算校验看到的是加前缀后的形态。
+func (s *Semaphore) fullKey() string {
+	if s.keyPrefix == "" {
+		return s.key
+	}
+	return s.keyPrefix + ":" + s.key
+}
+
 // semaphoreKeys 返回本信号量 Lua 脚本访问的键：ZSET + token 旁路 hash。
+// 两键均基于 [Semaphore.fullKey] 的有效键（前缀只加一次，owner 键由有效
+// 键推导——不得对 s.key 单独加前缀再拼 owner，否则同 slot 判定会看到
+// 不同的键形态）。
 func (s *Semaphore) semaphoreKeys() []string {
-	return []string{s.key, semaphoreOwnerKey(s.key)}
+	key := s.fullKey()
+	return []string{key, semaphoreOwnerKey(key)}
 }
 
 // ownerTTL 返回 owner 旁路 hash 的 PEXPIRE 生存期上限：max(2×slotTTL, 1min)
@@ -195,7 +217,7 @@ func (s *Semaphore) checkClusterSafeKeys() error {
 	}
 	return errors.Wrapf(ErrKeyNotClusterSafe,
 		"distlock: semaphore key %q (owner key %q) is not cluster-safe: key 含 '}' 且无有效 {tag}，Cluster 下无法与 owner 键同 slot；请改用带非空 tag 或不含 '}' 的 key",
-		s.key, keys[1])
+		keys[0], keys[1])
 }
 
 // releaseTimeout 是 Semaphore.Release 弃子限时（besteffort.Do）的墙钟上界。
@@ -231,7 +253,8 @@ var acquireStripes keyedlock.Striped
 // 对空 tag "{}" 与无闭合 '{' 一律回退整键哈希，而 [semaphoreOwnerKey] 只能
 // 对这类 key 追加 ":owner" 后缀——两键 CRC16 槽位通常不同，多键 Lua 脚本
 // 在 Cluster 上直接 CROSSSLOT。此前该形态是「未定义行为」（错误取决于服务
-// 端），现在在发命令前就返回本哨兵。
+// 端），现在在发命令前就返回本哨兵。错误文案携带**有效键**（v0.19.0 起，
+// 含 [WithSemaphorePrefix] 前缀）与 owner 键，便于直接定位实际 Redis 键名。
 //
 // 单机/哨兵/主从不受影响（非分片客户端不做同 slot 校验）；Ring 被保守地
 // 按分片形态处理（见 [redisslot.IsSharded]）。修复方式：改用带非空 hash-tag
@@ -282,6 +305,11 @@ func newSemaphoreToken() (string, error) {
 // 或含 '}' 无有效 tag（"a}b"）无法镜像，分片客户端下在发命令前返回
 // [ErrKeyNotClusterSafe]（单机/哨兵/主从不受影响）。
 //
+// 命名空间前缀（v0.19.0，[WithSemaphorePrefix]）：全部 Redis 键统一加
+// prefix+":"（空串 = 不加），owner 键与同 slot 校验均基于加前缀后的有效
+// 键；空串语义与 RedisLocker 的 WithPrefix("") 不同（后者生成 ":key"，
+// 见选项 godoc）。
+//
 // identifier 契约：必须**全局唯一**（推荐「实例 ID:任务 ID」）。Release/Renew
 // 只作用于本实例 Acquire 建立的会话（无本地会话时 Release 是幂等 no-op，
 // Renew 返 false）；不支持凭 identifier 跨进程代释放，跨进程同 identifier
@@ -304,10 +332,14 @@ func newSemaphoreToken() (string, error) {
 // 本类型不提供无 Redis 降级模式：信号量承载的是全局配额语义，降级放行
 // 会静默突破上界，nil client 一律报错。
 type Semaphore struct {
-	client  redis.UniversalClient
-	key     string
-	max     int
-	slotTTL time.Duration
+	client redis.UniversalClient
+	key    string
+	// keyPrefix 是可选命名空间前缀（v0.19.0，[WithSemaphorePrefix]）：有效
+	// 键 = prefix=="" ? key : prefix+":"+key（见 [Semaphore.fullKey]）。
+	// 空串 = 不加前缀，保持 v0.18 的键形态。
+	keyPrefix string
+	max       int
+	slotTTL   time.Duration
 	// now 可注入时钟：测试越过 slotTTL 验证过期回收，不真等。
 	now func() time.Time
 
@@ -403,6 +435,30 @@ func WithSemaphoreOnLockLost(fn func(identifier string)) SemaphoreOption {
 	return func(s *Semaphore) { s.onSlotLost = fn }
 }
 
+// WithSemaphorePrefix 给 Semaphore 的**全部** Redis 键加命名空间前缀
+// （v0.19.0）。有效键：
+//
+//	prefix == "" ? key : prefix + ":" + key
+//
+// 例如 NewSemaphore(client, "git-sync", 4, 30*time.Second,
+// WithSemaphorePrefix("quota")) 的实际键为 ZSET "quota:git-sync"，
+// owner 旁路 hash "{quota:git-sync}:owner"（owner 键由有效键推导，集群
+// 同 slot 判定与校验针对加前缀后的形态）。
+//
+// 空串/未设置 = 不加前缀，行为与 v0.18 完全一致。与 RedisLocker 的
+// [WithPrefix] 有意不同：WithPrefix("") 仍会生成 ":<key>"（历史怪癖，为
+// 兼容存量调用方保留），本选项把空串定义为「无命名空间」，不产生前导
+// 冒号。前缀原样拼接、不做转义或冒号归一（prefix 已带尾部冒号会得到
+// "quota::<key>"），调用方自行保证拼接结果符合业务命名规范。
+//
+// 前缀可以改善 Cluster 安全性：带非空 hash-tag 的前缀（如 "{tenant}:"）
+// 会让全部键共享同一 tag；若前缀把原本含 '}' 无 tag 的病态 key 变成带
+// 有效 tag 的形态，原本的 [ErrKeyNotClusterSafe] 也会随之消失——校验
+// 一律基于有效键实算，而非原始 key。
+func WithSemaphorePrefix(prefix string) SemaphoreOption {
+	return func(s *Semaphore) { s.keyPrefix = prefix }
+}
+
 // NewSemaphore 创建分布式信号量。key 为完整 Redis key（ZSET），
 // max 为最大并发持有者数，slotTTL 为单次占槽的有效期。
 // max/slotTTL 非法时在使用时报错（与 distlock 其余入口的 fail-fast 口径一致）。
@@ -482,7 +538,7 @@ func (s *Semaphore) Acquire(ctx context.Context, identifier string) (bool, error
 	// P1-2：脚本（Redis 定序）与 beginSession（进程定序）必须作为整体串行，
 	// 否则同 identifier 的两次并发 Acquire 可能交错出「Redis 写 t2、本地记
 	// t1」——t1 的 watchdog 续期失败会误报 onSlotLost 并清掉唯一 token。
-	unlock := acquireStripes.Lock(s.key + "\x00" + identifier)
+	unlock := acquireStripes.Lock(s.fullKey() + "\x00" + identifier)
 	defer unlock()
 
 	now := s.now()
@@ -604,7 +660,7 @@ func (s *Semaphore) Release(ctx context.Context, identifier string) error {
 	// Acquire/Cleanup 回收，不盲删以免误伤同 identifier 的新会话。
 	if removed < 0 {
 		s.logr().Warn("semaphore release: owner hash 缺失，token 无法校验，槽由 slotTTL 回收",
-			"key", s.key, "identifier", identifier)
+			"key", s.fullKey(), "identifier", identifier)
 	}
 	// 结果明确（含脚本 token 不匹配返回 0）：本代会话到此结束，清本地 token
 	// 并停本代 watchdog（token 比对，新会话状态原样保留）。
@@ -667,7 +723,7 @@ func (s *Semaphore) startAutoRenew(identifier, token string) {
 	}
 	w.onRetryErr = func(err error) {
 		s.logr().Warn("auto renew failed, will retry",
-			"key", s.key, "identifier", identifier, logx.ErrKey, err)
+			"key", s.fullKey(), "identifier", identifier, logx.ErrKey, err)
 	}
 	w.onLost = func() {
 		// Renew 返回 (false, nil)：槽位已丢失（过期回收/已被 Release/配额被
@@ -681,7 +737,7 @@ func (s *Semaphore) startAutoRenew(identifier, token string) {
 			return
 		}
 		s.logr().Warn("auto renew failed: semaphore slot lost or recycled",
-			"key", s.key, "identifier", identifier)
+			"key", s.fullKey(), "identifier", identifier)
 		if s.onSlotLost != nil {
 			s.onSlotLost(identifier)
 		}
@@ -693,7 +749,7 @@ func (s *Semaphore) startAutoRenew(identifier, token string) {
 			return
 		}
 		s.logr().Warn("auto renew exceeded max lifetime, giving up slot",
-			"key", s.key, "identifier", identifier, "max_lifetime", maxLifetime)
+			"key", s.fullKey(), "identifier", identifier, "max_lifetime", maxLifetime)
 		if s.onSlotLost != nil {
 			s.onSlotLost(identifier)
 		}
