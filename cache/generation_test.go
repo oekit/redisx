@@ -559,28 +559,6 @@ func TestNewRedisCache_NegativeTTLPanics(t *testing.T) {
 	NewRedisCache[testUser](nil, RedisConfig[testUser]{Prefix: "x:", TTL: time.Millisecond})
 }
 
-// TestTTLMillis_Clamp 量化护栏：亚毫秒/非正值一律抬到 1ms；正常值原样。
-func TestTTLMillis_Clamp(t *testing.T) {
-	tests := []struct {
-		in   time.Duration
-		want int64
-	}{
-		{in: 0, want: 1},
-		{in: -time.Second, want: 1},
-		{in: time.Nanosecond, want: 1},
-		{in: 500 * time.Microsecond, want: 1},
-		{in: time.Millisecond, want: 1},
-		{in: 1500 * time.Microsecond, want: 1},
-		{in: 2 * time.Millisecond, want: 2},
-		{in: time.Minute, want: 60_000},
-	}
-	for _, tc := range tests {
-		if got := ttlMillis(tc.in); got != tc.want {
-			t.Errorf("ttlMillis(%v) = %d, want %d", tc.in, got, tc.want)
-		}
-	}
-}
-
 // TestWriteAndBackfill_SubMillisecondTTLClamped P2-2：亚毫秒 cfg.TTL 在
 // Set 与 GetOrLoad 回填两条路径上都必须抬到 1ms（PX 0 会被 Redis 拒绝，
 // 回填曾静默失败）；Del 的 gen TTL 用量化值。

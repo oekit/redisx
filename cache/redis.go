@@ -13,6 +13,7 @@ import (
 	"github.com/oekit/pkg/contextx"
 	pkgerrors "github.com/oekit/pkg/errors"
 	"github.com/oekit/redisx/internal/redisslot"
+	ttlutil "github.com/oekit/redisx/internal/ttl"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -425,21 +426,6 @@ func (c *RedisCache[T]) effectiveTTL() time.Duration {
 	return c.cfg.TTL
 }
 
-// ttlMillis 把 TTL 量化成 Redis PX 用的毫秒值，**下限 1ms**（对齐
-// distlock.ttlMillis 的同形态护栏）。脚本里 `SET ... PX 0` 或 PX 负值会被
-// Redis 以 invalid expire time 拒绝：亚毫秒 TTL（Milliseconds()==0）与负值
-// 曾让 GetOrLoad 回填静默失败（P2-2，只记日志）。正亚毫秒抬到 1ms 与
-// go-redis formatMs 对 SET 的处理一致；非正值在公开入口已被拒绝
-// （SetWithTTL/SetRaw ttl<=0 返回错误、构造期 cfg.TTL<0 panic），此处兜底
-// 保证脚本参数永远合法。
-func ttlMillis(ttl time.Duration) int64 {
-	ms := ttl.Milliseconds()
-	if ms < 1 {
-		return 1
-	}
-	return ms
-}
-
 // SetWithTTL 设置缓存（自定义 TTL）。
 //
 // ttl 必须 > 0，<=0 返回错误（#113）：go-redis 对 TTL=0 不下发 EX ⇒ 写出
@@ -539,7 +525,7 @@ func (c *RedisCache[T]) DelBatch(ctx context.Context, keys ...string) error {
 		if err != nil {
 			return pkgerrors.Wrapf(err, "cache generation token")
 		}
-		cmds[i] = pipe.Eval(ctx, delWithGenerationSource, []string{fullKey, c.genKey(fullKey)}, token, ttlMillis(genTTL))
+		cmds[i] = pipe.Eval(ctx, delWithGenerationSource, []string{fullKey, c.genKey(fullKey)}, token, ttlutil.Millis(genTTL))
 	}
 	_, execErr := pipe.Exec(ctx)
 

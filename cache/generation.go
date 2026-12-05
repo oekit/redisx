@@ -12,6 +12,7 @@ import (
 	"github.com/oekit/pkg/contextx"
 	pkgerrors "github.com/oekit/pkg/errors"
 	"github.com/oekit/redisx/internal/redisslot"
+	ttlutil "github.com/oekit/redisx/internal/ttl"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -246,7 +247,7 @@ func (c *RedisCache[T]) setEntryWithGeneration(ctx context.Context, fullKey stri
 	}
 	return setWithGeneration.Run(ctx, c.client,
 		[]string{fullKey, c.genKey(fullKey)},
-		data, ttlMillis(ttl), token, ttlMillis(genTTL),
+		data, ttlutil.Millis(ttl), token, ttlutil.Millis(genTTL),
 	).Err()
 }
 
@@ -278,7 +279,7 @@ func (c *RedisCache[T]) delEntryWithGeneration(ctx context.Context, fullKey stri
 	}
 	return delWithGeneration.Run(ctx, c.client,
 		[]string{fullKey, c.genKey(fullKey)},
-		token, ttlMillis(genTTL),
+		token, ttlutil.Millis(genTTL),
 	).Err()
 }
 
@@ -288,7 +289,7 @@ func (c *RedisCache[T]) backfillGuarded(ctx context.Context, fullKey, genBefore,
 	ctx = contextx.OrBackground(ctx)
 	err := backfillIfUnchanged.Run(ctx, c.client,
 		[]string{c.genKey(fullKey), fullKey},
-		genBefore, data, ttlMillis(ttl),
+		genBefore, data, ttlutil.Millis(ttl),
 	).Err()
 	if err != nil {
 		c.log.Error("guarded backfill error", "key", fullKey, logx.ErrKey, err)
