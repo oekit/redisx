@@ -521,3 +521,46 @@ func TestNewTokenLimiter_NilOptionTolerated(t *testing.T) {
 		t.Fatal("expected allow on healthy redis")
 	}
 }
+
+// TestTokenLimiter_FallbackFastPath_CtxCanceledDoesNotConsumeBucket 回归
+// （对抗审计 C2）：兜底快路径（redisAlive=false）此前在查 ctx 之前直接
+// AllowN 本地桶，已取消的请求会扣减本地令牌并返回 false。修复后取消请求
+// 返回 false 且桶余量不变——该 false 只表示请求被放弃，不代表配额耗尽。
+func TestTokenLimiter_FallbackFastPath_CtxCanceledDoesNotConsumeBucket(t *testing.T) {
+	store, _ := newTestStore(t)
+	flaky := newFlakyScripter(store)
+	// rate=1/s、burst=2：首发故障降级消耗 1 个令牌后剩 1 个，便于区分
+	// 「取消请求是否偷吃令牌」。探活间隔拉大，保持降级态稳定。
+	l := NewTokenLimiter(1, 2, flaky, "tctx",
+		WithTokenFallback(), WithTokenPingInterval(time.Hour))
+	t.Cleanup(func() { _ = l.Close(context.Background()) })
+	ctx := context.Background()
+
+	flaky.setFail(true)
+	if !l.Allow(ctx) {
+		t.Fatal("first fallback allow must pass (burst=2, consumes 1)")
+	}
+	if l.redisAlive.Load() {
+		t.Fatal("expected redisAlive=false so the next allow uses the fast path")
+	}
+
+	before := l.rescueLimiter.Tokens() // ≈1（remaining）
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if l.Allow(cctx) {
+		t.Fatal("canceled ctx must be rejected on the fallback fast path")
+	}
+	after := l.rescueLimiter.Tokens()
+	// 允许时间带来的微量回补（rate=1/s），但绝不允许扣减一个令牌。
+	if after < before-0.5 {
+		t.Fatalf("canceled request consumed the local bucket: tokens before=%v after=%v", before, after)
+	}
+
+	// 剩余令牌仍可用，用尽后拒绝——证明取消请求没有偷吃。
+	if !l.Allow(ctx) {
+		t.Fatal("remaining token must still be available after canceled request")
+	}
+	if l.Allow(ctx) {
+		t.Fatal("expected local bucket exhausted after consuming the remaining token")
+	}
+}

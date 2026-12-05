@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -299,4 +300,48 @@ func TestPeriodLimit_RescueConcurrent(t *testing.T) {
 	loadWG.Wait()
 	close(stop)
 	toggleWG.Wait()
+}
+
+// TestPeriodLimit_RescueFastPath_CtxCanceledDoesNotConsumeBucket 回归（对抗
+// 审计 C2）：降级快路径此前在查 ctx 之前直接 takeRescued，已取消的请求会
+// 消耗本地兜底桶并返回成功。修复后快路径与正常路径同口径：ctx 已取消返回
+// (Unknown, ctx err)，且不扣减兜底桶（burst=2 的桶在取消请求后仍剩 1 个）。
+func TestPeriodLimit_RescueFastPath_CtxCanceledDoesNotConsumeBucket(t *testing.T) {
+	store, _ := newTestStoreFastFail(t)
+	flaky := newFlakyScripter(store)
+	l := NewPeriodLimit(time.Minute, 100, flaky, "pctx",
+		WithRescue(RescueBoundedLocal),
+		WithRescueBucket(func(string) LocalLimiter { return newLocalBucket(1, 2) }),
+		WithRescuePingInterval(time.Hour),
+	)
+	t.Cleanup(func() { _ = l.Close(context.Background()) })
+	ctx := context.Background()
+
+	// 首次 Redis 故障触发降级：startMonitor 同步置 redisAlive=false，同时
+	// 消耗兜底桶第 1 个令牌（burst=2，剩 1）。
+	flaky.setFail(true)
+	if code, err := l.Take(ctx, "k"); err != nil || code != Allowed {
+		t.Fatalf("first rescued take = (%d, %v), want (Allowed, nil)", code, err)
+	}
+	if l.redisAlive.Load() {
+		t.Fatal("expected redisAlive=false so the next take uses the fast path")
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	code, err := l.Take(cctx, "k")
+	if code != Unknown {
+		t.Fatalf("canceled fast-path take code = %d, want Unknown", code)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled fast-path take err = %v, want context.Canceled", err)
+	}
+
+	// 取消请求未消耗桶：剩余 1 个令牌仍可用；再下一发才 OverQuota。
+	if code, err := l.Take(ctx, "k"); err != nil || code != Allowed {
+		t.Fatalf("take after canceled ctx = (%d, %v), want (Allowed, nil) — canceled request must not consume the bucket", code, err)
+	}
+	if code, err := l.Take(ctx, "k"); err != nil || code != OverQuota {
+		t.Fatalf("bucket exhaustion take = (%d, %v), want (OverQuota, nil)", code, err)
+	}
 }

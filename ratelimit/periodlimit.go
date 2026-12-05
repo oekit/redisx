@@ -223,6 +223,11 @@ func (l *PeriodLimit) Take(ctx context.Context, key string) (int, error) {
 	// 降级快路径：探活已判 Redis 故障时直接走本地降级口径（TokenLimiter
 	// reserveN 同款），不再触碰 Redis。
 	if l.rescue != RescueOff && !l.redisAlive.Load() {
+		// ctx 已取消/超时：与正常路径口径一致返回 (Unknown, ctx err)，且
+		// **不消耗本地兜底桶**——已取消的请求不应占用后续真实请求的配额。
+		if err := ctx.Err(); err != nil {
+			return Unknown, err
+		}
 		return l.takeRescued(key)
 	}
 
