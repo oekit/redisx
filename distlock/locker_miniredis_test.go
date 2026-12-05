@@ -143,8 +143,12 @@ func TestUnlock_NotHeldKeepsNewHolderLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 等 TTL 过期（watchdog 未启用，无续期），新持有者获锁。
-	time.Sleep(120 * time.Millisecond)
+	// 等 TTL 过期（watchdog 未启用，无续期），新持有者获锁。ClockTTL 下 TTL
+	// 随墙钟递减，用轮询等 key 消失（正常 ~50ms，慢调度只会延后判定，不会
+	// 在 TTL 未到期时误判失败）。
+	waitForCond(t, 3*time.Second, "lock must expire before the new owner can acquire", func() bool {
+		return !mr.Exists("lock:k1")
+	})
 	newOwner, err := l.TryLock(ctx, "k1", time.Minute)
 	if err != nil {
 		t.Fatalf("new owner failed to acquire after TTL expiry: %v", err)
@@ -279,9 +283,21 @@ func TestLock_Success_AfterContention(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 第二次: 在另一个 goroutine 解锁后, 我们的 Lock 应当能拿到
+	// 第二次: 在另一个 goroutine 解锁后, 我们的 Lock 应当能拿到。
+	// 以 onLock 的「被占用」事件作同步点替代 Sleep(50ms)：Lock 的第一次
+	// TryLock 撞锁即触发解锁 goroutine，下一次重试（缩短到 5ms）必然成功。
+	contended := make(chan struct{}, 1)
+	l.onLock = func(_ string, acquired bool, err error) {
+		if !acquired && err == nil {
+			select {
+			case contended <- struct{}{}:
+			default:
+			}
+		}
+	}
+	l.retryInterval = 5 * time.Millisecond
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		<-contended
 		_ = l.Unlock(context.Background(), "k1", firstOwner)
 	}()
 

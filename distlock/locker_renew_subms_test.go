@@ -104,22 +104,43 @@ func TestTTLMillis_SingleSource(t *testing.T) {
 
 // TestRenew_AutoRenew_SubMillisecondTTL 回归测试（#54）：配了自动续期且 TTL
 // 为亚毫秒时，锁**不得**在第一次续期 tick 就消失。
+//
+// 确定性判据（原实现 Sleep(20ms) 后断言 key 仍在，靠固定观察窗猜 tick）：
+// 以 miniredis 命令计数增长作为「至少一次续期脚本已执行」的进度同步点，
+// 然后立即断言 key 仍存在。miniredis 的 TTL 默认不随墙钟递减（仅
+// FastForward/ClockTTL 推进），因此 key 只可能因脚本执行 PEXPIRE 0 而消失
+// ——正是本用例要钉的缺陷形态；调度停顿再久也不会造成假失败。
+// 续期量化下限（500µs → 1ms）由续期脚本的 PEXPIRE 参数与 key 存活共同钉住。
 func TestRenew_AutoRenew_SubMillisecondTTL(t *testing.T) {
 	mr := miniredis.RunT(t)
 	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = c.Close() })
-	l := NewRedisLocker(c, WithAutoRenew())
+	// 关闭安全网（负值 = 不限制）：默认 maxLifetime = 10×ttl = 5ms，可能在
+	// 首个 1ms tick 前就放弃续期——那是 #39 的另一条语义，不应干扰本用例
+	// 对「亚毫秒 TTL 量化」的判定。
+	l := NewRedisLocker(c, WithAutoRenew(), WithMaxAutoRenew(-1*time.Second))
 	ctx := context.Background()
 
 	const subTTL = 500 * time.Microsecond
 
-	if _, err := l.TryLock(ctx, "subms-auto-key", subTTL); err != nil {
+	ownerID, err := l.TryLock(ctx, "subms-auto-key", subTTL)
+	if err != nil {
 		t.Fatalf("TryLock: %v", err)
 	}
-	// 观察窗口覆盖多次续期 tick（间隔下限 1ms）。
-	time.Sleep(20 * time.Millisecond)
-
+	st := watchdogState(t, &l.locks, "subms-auto-key")
+	base := mr.CommandCount()
+	waitCommandCountAbove(t, mr, base) // 等第一次续期 tick 真正打到 Redis
 	if !mr.Exists("lock:subms-auto-key") {
 		t.Fatal("自动续期把锁删掉了（PEXPIRE 0）——第一次 tick 就失锁")
 	}
+	if ttl := mr.TTL("lock:subms-auto-key"); ttl <= 0 {
+		t.Fatalf("renew must leave a positive TTL after sub-ms quantization, got %v", ttl)
+	}
+
+	// 收尾：1ms 续期周期必须显式停掉，避免 goroutine 跨用例泄漏
+	// （drained 关闭 = 不再有在途续期命令）。
+	if err := l.Unlock(ctx, "subms-auto-key", ownerID); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	waitDrained(t, st)
 }

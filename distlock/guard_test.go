@@ -241,8 +241,10 @@ func TestBruteForceGuard_CtxCancelNotDegraded(t *testing.T) {
 // 的调用方会放过处于拒绝态的请求。修复后 Fail 的锁定态以脚本侧锁定标记
 // （SET PX penalty 的存在性）为唯一口径，与 Check 同源。
 func TestBruteForceGuard_FailLockedAfterWindowSlide(t *testing.T) {
-	// 短窗口（300ms）+ 长锁定（5s）构造 LockTTL > Window 的脱节形态，
-	// 真实时钟即可跨过窗口，不依赖时钟注入。
+	// 短窗口（300ms）+ 长锁定（5s）构造 LockTTL > Window 的脱节形态。
+	// 窗口判定走 Lockout 的可注入时钟（g.dist.now）：推进逻辑时间即跨过
+	// 窗口，锁定标记的 Redis TTL（miniredis 默认不随墙钟递减）仍在——无需
+	// 真实等待。
 	mr := miniredis.RunT(t)
 	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = c.Close() })
@@ -252,6 +254,8 @@ func TestBruteForceGuard_FailLockedAfterWindowSlide(t *testing.T) {
 		Window:    300 * time.Millisecond,
 		LockTTL:   5 * time.Second,
 	})
+	clock := newFakeClock(time.Now())
+	g.dist.now = clock.Now
 	ctx := context.Background()
 
 	for i := 0; i < 3; i++ {
@@ -268,7 +272,10 @@ func TestBruteForceGuard_FailLockedAfterWindowSlide(t *testing.T) {
 	}
 
 	// 窗口滑走（旧失败全部出窗）而锁定标记仍在（PTTL 未到期）。
-	time.Sleep(350 * time.Millisecond)
+	// 注入可推进时钟：窗口判定走 g.dist.now 的 Go 侧毫秒，推进逻辑时间
+	// 即可越过窗口；锁定标记的 SET PX 是 Redis TTL（miniredis 默认不随
+	// 墙钟递减），仍处于活跃锁定。不再 Sleep(350ms)。
+	clock.Advance(350 * time.Millisecond)
 
 	locked, err := g.Fail(ctx, "user:42")
 	if err != nil {
