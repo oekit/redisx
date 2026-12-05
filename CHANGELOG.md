@@ -1,3 +1,14 @@
+## [v0.18.0] — 2026-12-05
+
+- **BREAKING**（Cluster/Ring 行为收口，深度对抗复审 P1-1）：多键原子路径的「同 slot」从字符串构造承诺改为运行期实算（CRC16-XMODEM % 16384 + hash-tag 语义复刻，`internal/redisslot`）。不可镜像形态（空 tag `{}`、含 `}` 无有效 tag、空 key）在分片部署下：`distlock.Semaphore` 前置返回新哨兵 `ErrKeyNotClusterSafe`（信号量必须原子访问 ZSET+owner 两键，无法降级）；`cache` 自动降级为无守卫单键路径并首次 Warn 一次（不再 CROSSSLOT；需要失效守卫请使用带非空 `{tag}` 或不含 `}` 的键）。单机/哨兵/主从行为不变。
+- fix(cache): 世代快照由 MGET 改同 slot 双键 Lua `GET`×2——键名冲突的 hash/list 恢复 WRONGTYPE 报错，不再被静默当 miss 并 SET 覆盖（数据安全回归）；genTTL 10min→1h（「空==空」跨代假放行窗口收窄到病理级）；gen token 改 56-bit 十进制随机数（滚动升级期旧写者 `INCR` 仍可成功 ⇒ 新读者保守放弃而非守卫盲区；带 hash-tag Prefix 的旧键名分叉无法自动兼容，仍须整批升级）；`DelBatch` 逐命令聚合错误（部分成功可观测，godoc 明示「重试整批幂等」）。
+- fix(distlock): 同 identifier 并发 Acquire 用条带锁（`internal/keyedlock`）串行化「脚本+beginSession」，消除本地 token/watchdog 与 Redis owner 错代导致的误 `onSlotLost`/清 token/槽无人续期；`endSession` 改布尔门控——被新会话接管的旧 watchdog 退出不再误报；过期槽分块清理改 `unpack` 批处理（3 call/轮，替代每成员 2 call 的无界阻碍）；owner 旁路 hash 加 PEXPIRE（max(2×slotTTL, 1min)，全员死亡自过期）且 Release 遇 owner 缺失记 Warn；`stopAutoRenew`/`stopRenewState` 改 `CompareAndDelete`（消除「不匹配回填」残留的死 state）；`releaseTimeout` 改用 `pkgdistlock.ReleaseTimeout` 单源（原为 3s 字面量复写）。
+- fix(root/ratelimit): 构造器统一容忍 nil 选项（条件拼装 opts 不再构造期 panic，对齐 etcdx）；`NewBloomFilter` 构造期校验 capacity>0 / errorRate∈(0,1) / key 非空（零 Redis 调用，错误文案 Go 侧直出）；降级快路径先查 `ctx.Err()`——已取消请求不再消耗本地兜底桶（Period 返回 `Unknown+err`、Token 返回 false 且不扣桶，与正常路径 ctx 口径一致）。
+- refactor: `ttlMillis` 收编 `internal/ttl` 单源（cache 与 distlock 两份逐字相同实现及其「互相%对齐」注释退役）。
+- docs: 根 doc.go 新增 **Key 前缀矩阵**（九组件最终键形态/空值语义/两条实践纪律）与 `Client()` 裸路径警示（绕过 ConvertKey，业务键会分裂）；Semaphore identifier 全局唯一 + Release 仅本实例会话契约；Locker.Unlock 重试语义（`ErrLockNotHeld` 可能表示上次已成功）；ratelimit 降级家族返回契约对照；cache 补 GetOrLoad×pkg `SingleFlightCache` 并发组合契约（16 并发 miss 仅 1 次 Source，不内建 singleflight 的裁决）。
+
+关联问题单：redisx#252、redisx#258。
+
 ## [v0.17.0] — 2026-12-04
 
 - **BREAKING**（0.x minor 窗口）：`GetDelCompat`（Redis < 6.2 的 Lua 回退）全链删除——根包命令面自此假定 Redis >= 6.2（GETDEL 等 6.2+ 命令）；矩阵内外零消费方，老服务端请升级 Redis 或停留 v0.16.x（README/doc.go/Pipeline 文档已标注版本要求）。
