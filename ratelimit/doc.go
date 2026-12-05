@@ -65,6 +65,22 @@
 // 不可区分（与 TokenLimiter 兜底同口径）——需要**显式观测**「当前在 Redis
 // 限还是在本地限」的用 [ResilientLimiter]（[Decision.Source]）。
 //
+// # 降级家族返回契约对照（#125/#118）
+//
+// 三个内置降级家族（含探活回切）的返回形态不同，混用前按此核对：
+//
+//   - [PeriodLimit.Take]：int 三态——[Allowed]|[HitQuota]|[OverQuota] + nil；
+//     Redis 故障且不可降级时 [Unknown] + err。降级与 Redis 判定在返回码上
+//     不可区分。
+//   - [TokenLimiter.Allow]/[AllowN]：bool——true 放行 / false 拒绝；降级
+//     与 Redis 拒绝不可区分，ctx 取消同样 false 且不扣减本地桶。
+//   - [ResilientLimiter.Allow]：[Decision]（Allowed + [Source]）+ err——
+//     判定与依据同时返回，Redis 故障降级以 Source 显式区分。
+//
+// 需要把「Redis 限 vs 本地限」上报 metrics/日志时用 [ResilientLimiter]
+// （Source 可观测）；只需要布尔放行口径用 [TokenLimiter]；需要固定窗口
+// 原子配额且自行决定故障口径用 [PeriodLimit]。
+//
 // # 组合原语 ResilientLimiter（#118）
 //
 //	l := ratelimit.NewResilientLimiter(
