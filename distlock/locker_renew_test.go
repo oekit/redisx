@@ -40,8 +40,13 @@ func TestTryLock_AutoRenew_RegistersState(t *testing.T) {
 	}
 }
 
-// TestTryLock_AutoRenew_KeepsLockAlive TryLock 后短 TTL 锁必须被续期保活：
-// 观察窗口远超 TTL，若未续期 key 早已过期；Unlock 后停止续期即可过期。
+// TestTryLock_AutoRenew_KeepsLockAlive TryLock 后短 TTL 锁必须被续期保活。
+//
+// 确定性判据（原实现 300ms 循环内每 20ms 断言 key 存在）：miniredis 的 TTL
+// 默认不随墙钟递减，该循环实际只证明「key 没被删」。改为等续期命令真正
+// 到达 Redis（命令计数增长是进度同步点），断言续期把 TTL 刷新回满值，
+// 再等第二次续期确认持续在转；Unlock 后等 drained（goroutine 退出）再
+// FastForward，避免任何在途续期落在快进之后。
 func TestTryLock_AutoRenew_KeepsLockAlive(t *testing.T) {
 	mr := miniredis.RunT(t)
 	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -53,19 +58,24 @@ func TestTryLock_AutoRenew_KeepsLockAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TryLock: %v", err)
 	}
+	st := watchdogState(t, &l.locks, "try-keep-key")
 
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if !mr.Exists("lock:try-keep-key") {
-			t.Fatal("TryLock lock must be kept alive by auto-renew past its TTL")
-		}
-		time.Sleep(20 * time.Millisecond)
+	base := mr.CommandCount()
+	waitCommandCountAbove(t, mr, base) // 第一次续期已执行
+	if !mr.Exists("lock:try-keep-key") {
+		t.Fatal("TryLock lock must be kept alive by auto-renew past its TTL")
 	}
+	if ttl := mr.TTL("lock:try-keep-key"); ttl != 200*time.Millisecond {
+		t.Fatalf("auto renew must refresh the lock TTL back to %v, got %v", 200*time.Millisecond, ttl)
+	}
+	second := mr.CommandCount()
+	waitCommandCountAbove(t, mr, second) // 第二次续期：证明 watchdog 持续在转
 
-	// Unlock 停止续期后，快进时钟锁应自然过期
+	// Unlock 停止续期后（drained = goroutine 退出、无在途命令），快进时钟锁应过期。
 	if err := l.Unlock(ctx, "try-keep-key", ownerID); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
+	waitDrained(t, st)
 	mr.FastForward(3 * time.Second)
 	if mr.Exists("lock:try-keep-key") {
 		t.Error("lock must expire after Unlock stops auto-renew")
