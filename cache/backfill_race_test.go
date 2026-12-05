@@ -197,14 +197,14 @@ func TestSetNilFailFastUnchanged(t *testing.T) {
 	}
 }
 
-// --- v0.17.0 深度审计 P1-1：世代守卫读序 TOCTOU（MGET 原子快照） ---
+// --- v0.17.0 深度审计 P1-1 / v0.18.0 P1-4：世代守卫读序（同 slot 双键 Lua 快照） ---
 
 // TestGetOrLoad_WriteBeforeSnapshotWins 确定性交错：读值与读世代是同一次
-// MGET，写落在「旧实现的 entry GET 已 miss、gen GET 未发生」窗口内。
-// beforeMGet 钩子在快照转发前同步完成一次并发 Set——新实现把这次写收进
-// 同一快照，读者必须直接看到新值（不回源、更不得用旧值覆盖）；若回退为
-// 「GET entry 后再 GET gen」，钩子不触发，Source 的旧值会通过写后 gen 比对
-// 覆盖新值，本用例失败。
+// 快照脚本（v0.18.0 起为 KEYS=[entry,gen] 的 Lua GET×2），写落在「旧实现
+// 的 entry GET 已 miss、gen GET 未发生」窗口内。beforeSnapshot 钩子在快照
+// 转发前同步完成一次并发 Set——新实现把这次写收进同一快照，读者必须直接
+// 看到新值（不回源、更不得用旧值覆盖）；若回退为「GET entry 后再 GET gen」，
+// 钩子不触发，Source 的旧值会通过写后 gen 比对覆盖新值，本用例失败。
 func TestGetOrLoad_WriteBeforeSnapshotWins(t *testing.T) {
 	client, _ := newTestRedisClient(t)
 	rec := newRecordingClient(t, client)
@@ -219,7 +219,7 @@ func TestGetOrLoad_WriteBeforeSnapshotWins(t *testing.T) {
 	}
 	c := NewRedisCache[testUser](rec, cfg)
 	var once sync.Once
-	rec.beforeMGet = func() {
+	rec.beforeSnapshot = func() {
 		once.Do(func() {
 			// 并发实例在快照前完成一次显式写（走完整写路径：SET + bump）。
 			if err := c.Set(context.Background(), "k", &testUser{Name: "fresh-v1"}); err != nil {
@@ -248,9 +248,10 @@ func TestGetOrLoad_WriteBeforeSnapshotWins(t *testing.T) {
 	}
 }
 
-// TestGetOrLoad_MissPathSingleAtomicMGet 结构性钉死：miss 路径只有一次
-// MGET [entry, gen]（无串行 GET），回填脚本的 genBefore 直接来自该快照。
-func TestGetOrLoad_MissPathSingleAtomicMGet(t *testing.T) {
+// TestGetOrLoad_MissPathSingleAtomicSnapshot 结构性钉死：miss 路径只发一次
+// 同 slot 双键快照脚本 KEYS=[entry, gen]、零 ARGV（不再 MGET、无串行 GET），
+// 回填脚本的 genBefore 直接来自该快照。
+func TestGetOrLoad_MissPathSingleAtomicSnapshot(t *testing.T) {
 	client, mr := newTestRedisClient(t)
 	rec := newRecordingClient(t, client)
 	loads := 0
@@ -263,7 +264,7 @@ func TestGetOrLoad_MissPathSingleAtomicMGet(t *testing.T) {
 		},
 	})
 	// 预置世代痕迹：快照必须把 token 一并取回（旧实现是第二次串行 GET）。
-	if err := mr.Set(c.genKey(c.fullKey("k")), "tok-sentinel"); err != nil {
+	if err := mr.Set(c.genKey(c.fullKey("k")), "123456789"); err != nil {
 		t.Fatalf("seed gen: %v", err)
 	}
 
@@ -277,22 +278,29 @@ func TestGetOrLoad_MissPathSingleAtomicMGet(t *testing.T) {
 	if got := rec.countGet(); got != 0 {
 		t.Fatalf("miss 路径不得走串行 GET（TOCTOU 来源），got %d 次", got)
 	}
-	if got := rec.countMGet(); got != 1 {
-		t.Fatalf("miss 路径 MGET 次数 = %d, want 1 次原子快照", got)
+	if got := rec.countMGet(); got != 0 {
+		t.Fatalf("快照不得再用 MGET（P1-4：WRONGTYPE 会被吞成 nil），got %d 次", got)
 	}
-	mgot := rec.mgetKeys()
-	if len(mgot) != 1 || len(mgot[0]) != 2 ||
-		mgot[0][0] != c.fullKey("k") || mgot[0][1] != c.genKey(c.fullKey("k")) {
-		t.Fatalf("MGET 键序应为 [entry, gen]，得到 %v", mgot)
-	}
-	var backfills int
+	var snapshots, backfills int
 	for _, call := range rec.calls() {
+		if len(call.args) == 0 {
+			snapshots++
+			if len(call.keys) != 2 || call.keys[0] != c.fullKey("k") || call.keys[1] != c.genKey(c.fullKey("k")) {
+				t.Fatalf("快照脚本 KEYS 应为 [entry, gen]，得到 %v", call.keys)
+			}
+			// 双键同 slot 是脚本能发出去的前提（Cluster 下否则 CROSSSLOT）。
+			assertDerivedPair(t, c, call.keys)
+			continue
+		}
 		if len(call.args) == 3 { // backfill: genBefore, value, PX ms
 			backfills++
-			if call.args[0] != "tok-sentinel" {
-				t.Fatalf("回填 genBefore = %v, want 来自 MGET 快照的 tok-sentinel", call.args[0])
+			if call.args[0] != "123456789" {
+				t.Fatalf("回填 genBefore = %v, want 来自快照的 123456789", call.args[0])
 			}
 		}
+	}
+	if snapshots != 1 {
+		t.Fatalf("快照脚本调用 %d 次, want 1", snapshots)
 	}
 	if backfills != 1 {
 		t.Fatalf("回填脚本调用 %d 次, want 1", backfills)
@@ -300,7 +308,7 @@ func TestGetOrLoad_MissPathSingleAtomicMGet(t *testing.T) {
 }
 
 // TestGetOrLoad_SnapshotHitSkipsSource 快照里条目已存在直接按命中返回：
-// 不回源、不回填（miss 路径 1 次 MGET 的收益来自这里）。
+// 不回源、不回填（miss 路径 1 次快照脚本的收益来自这里）。
 func TestGetOrLoad_SnapshotHitSkipsSource(t *testing.T) {
 	client, _ := newTestRedisClient(t)
 	rec := newRecordingClient(t, client)
@@ -329,10 +337,11 @@ func TestGetOrLoad_SnapshotHitSkipsSource(t *testing.T) {
 	if loads != 0 {
 		t.Fatalf("命中路径调用了 Source %d 次", loads)
 	}
-	if calls := rec.calls(); len(calls) != 0 {
-		t.Fatalf("命中路径不得产生写/回填脚本: %+v", calls)
+	calls := rec.calls()
+	if len(calls) != 1 || len(calls[0].args) != 0 {
+		t.Fatalf("命中路径应只有 1 次快照脚本（无回填/无写），得到 %+v", calls)
 	}
-	if n := rec.countMGet(); n != 1 {
-		t.Fatalf("GetOrLoad 应只做 1 次 MGET，got %d", n)
+	if n := rec.countMGet(); n != 0 {
+		t.Fatalf("命中路径不得用 MGET，got %d", n)
 	}
 }

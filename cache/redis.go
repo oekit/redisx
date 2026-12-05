@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/oekit/logx"
 	"github.com/oekit/pkg/cache"
 	"github.com/oekit/pkg/contextx"
 	pkgerrors "github.com/oekit/pkg/errors"
+	"github.com/oekit/redisx/internal/redisslot"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -73,6 +75,15 @@ type RedisCache[T any] struct {
 	// log 是 per-instance 日志（#120）：cfg.Logger 注入或缺省
 	// logx.Delegating("cache-redis")，构造期定死、运行期只读。
 	log logx.Logger
+
+	// sharded 构造期判定 client 是否为分片形态（Cluster/Ring，经
+	// redisslot.IsSharded）。仅分片形态才要求「条目键 + 世代键同 slot」，
+	// 不可镜像键在此形态下降级为无守卫单键路径（v0.18.0 P1-1）。
+	sharded bool
+
+	// degradedWarn 保证「不可镜像键降级」每实例只 Warn 一次（sync.Once），
+	// 避免每键/每请求刷屏。
+	degradedWarn sync.Once
 }
 
 // 编译期接口契约：RedisCache 实现 data/cache 门面接口（泛型接口取具体
@@ -115,6 +126,10 @@ func NewRedisCache[T any](client redis.UniversalClient, cfg RedisConfig[T]) *Red
 		// 显式传 defaultSerializer 与未传）。
 		defaultJSON: cfg.Serializer == nil && cfg.Deserializer == nil,
 		log:         logx.Delegating("cache-redis"),
+		// 分片形态判定必须早于任何读写：决定世代守卫脚本与降级单键路径
+		// 的选择（P1-1）。nil client 落入 default ⇒ false，仅用于构造期
+		// 校验的实例不会真的发命令。
+		sharded: redisslot.IsSharded(client),
 	}
 	if cfg.Logger != nil {
 		c.log = cfg.Logger
@@ -147,8 +162,9 @@ func (c *RedisCache[T]) Get(ctx context.Context, key string) (*T, error) {
 // 命中有效值返回 (&T, false, nil)；
 // 命中损坏条目（反序列化失败）同样返回 (nil, false, nil)——与空字节同口径
 // 按 miss 处理（#213）。
-// GetOrLoad 不再走本方法：miss 路径用 snapshot 的单次 MGET 同时取条目与
-// 世代（P1-1），判定逻辑与 Get 共用 decodeEntry，口径不漂移。
+// GetOrLoad 不再走本方法：miss 路径用 snapshot 的同 slot 双键 Lua 脚本
+// 同时取条目与世代（P1-1/P1-4），判定逻辑与 Get 共用 decodeEntry，口径
+// 不漂移。
 func (c *RedisCache[T]) getInternal(ctx context.Context, key string) (*T, bool, error) {
 	data, err := c.client.Get(ctx, c.fullKey(key)).Bytes()
 	if err != nil {
@@ -216,13 +232,28 @@ func (c *RedisCache[T]) GetOrLoad(ctx context.Context, key string) (*T, error) {
 	ctx = contextx.OrBackground(ctx)
 	fullKey := c.fullKey(key)
 
-	// 1. 单次 MGET 原子快照：条目值与世代 token 取自**同一时刻**（v0.17.0
-	// 深度审计 P1-1）。旧实现 miss 后先 GET entry、再 GET gen 两次串行读，
-	// 写落在两次读之间时 genBefore 读到的是**写后**的新 token，Source 返回
-	// 旧值后回填 Lua 比对通过 ⇒ 旧值覆盖新值（TOCTOU）。MGET 是单条命令
-	// （Redis 单线程执行，天然原子），快照内值与世代不可能跨越一次写。
-	// 快照里条目已存在直接按命中返回：miss 路径从 2 次串行 GET 降为 1 RTT。
-	entry, genBefore, err := c.snapshot(ctx, fullKey)
+	// 1. 单次同 slot 双键脚本原子快照：条目值与世代 token 取自**同一时刻**
+	// （v0.17.0 深度审计 P1-1；v0.18.0 P1-4 把 MGET 换成 Lua GET×2——
+	// MGET 对 WRONGTYPE 键返回 nil 会把类型冲突当 miss 覆盖）。旧实现 miss
+	// 后先 GET entry、再 GET gen 两次串行读，写落在两次读之间时 genBefore
+	// 读到的是**写后**的新 token，Source 返回旧值后回填 Lua 比对通过 ⇒ 旧值
+	// 覆盖新值（TOCTOU）。快照内值与世代不可能跨越一次写；条目已存在直接
+	// 按命中返回，miss 路径仍是 1 RTT。
+	//
+	// 分片形态下不可镜像键（见 genKey godoc）不能发双键脚本（CROSSSLOT），
+	// 降级为无守卫单键 GET：拿不到世代痕迹 ⇒ 回填也无守卫（doc.go 语义）。
+	mirrorable := c.generationMirrorable(fullKey)
+	var (
+		entry     []byte
+		genBefore string
+		err       error
+	)
+	if mirrorable {
+		entry, genBefore, err = c.snapshot(ctx, fullKey)
+	} else {
+		c.warnGenerationDegraded()
+		entry, err = c.getEntryUnguarded(ctx, fullKey)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -240,22 +271,27 @@ func (c *RedisCache[T]) GetOrLoad(ctx context.Context, key string) (*T, error) {
 		return nil, nil
 	}
 
-	// data#357：genBefore 与条目值同属上一跳 MGET 快照——Source 执行期间
-	// 的写后失效（Del/Set 族，含其他实例的）会换掉 token，回填比对不等即
-	// 整笔放弃（generation.go 的竞态推演）。命中路径零额外读。
+	// data#357：genBefore 与条目值同属上一跳快照——Source 执行期间的写后
+	// 失效（Del/Set 族，含其他实例的）会换掉 token，回填比对不等即整笔放弃
+	// （generation.go 的竞态推演）。命中路径零额外读。
 	source, err := c.cfg.Source(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 
 	// 3. 回填缓存（代数守卫：gen 未变才写；放弃是安全的——失效刚发生，
-	// 下一次读重新回源拿新值，自愈。回填 best-effort 契约不变。）
+	// 下一次读重新回源拿新值，自愈。回填 best-effort 契约不变。不可镜像键
+	// 降级为无守卫 SET。）
 	if source == nil {
 		// 缓存空值防穿透：nullValue 哨兵（#247）——写的是精确哨兵字节而非
 		// "null" JSON，读路径按 null marker 识别（防穿透语义成立）。marker
 		// 与值回填同走代数守卫（被删行复活的 marker 同样不得穿越失效）。
 		if c.nullTTL > 0 {
-			c.backfillGuarded(ctx, fullKey, genBefore, nullValue, c.nullTTL)
+			if mirrorable {
+				c.backfillGuarded(ctx, fullKey, genBefore, nullValue, c.nullTTL)
+			} else {
+				c.backfillUnguarded(ctx, fullKey, nullValue, c.nullTTL)
+			}
 		}
 		return nil, nil
 	}
@@ -266,39 +302,66 @@ func (c *RedisCache[T]) GetOrLoad(ctx context.Context, key string) (*T, error) {
 		return source, nil // 序列化失败仍返回数据
 	}
 
-	c.backfillGuarded(ctx, fullKey, genBefore, string(data), c.effectiveTTL())
+	if mirrorable {
+		c.backfillGuarded(ctx, fullKey, genBefore, string(data), c.effectiveTTL())
+	} else {
+		c.backfillUnguarded(ctx, fullKey, string(data), c.effectiveTTL())
+	}
 
 	return source, nil
 }
 
-// snapshot 用一次 MGET 取条目键与世代键的**同一时刻**快照（GetOrLoad
-// miss 路径专用，P1-1）。MGET 返回 []any：缺失为 nil，字符串为 string。
+// getEntryUnguarded 是无世代快照的单键 GET（分片形态下不可镜像键的降级
+// 读路径）：语义与 getInternal 一致（miss 返回 nil，不报 redis.Nil）。
+func (c *RedisCache[T]) getEntryUnguarded(ctx context.Context, fullKey string) ([]byte, error) {
+	data, err := c.client.Get(ctx, fullKey).Bytes()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, nil
+		}
+		return nil, pkgerrors.Wrapf(err, "cache get")
+	}
+	return data, nil
+}
+
+// snapshot 用一次同 slot 双键 Lua 脚本取条目键与世代键的**同一时刻**快照
+// （GetOrLoad miss 路径专用，P1-1/P1-4）。KEYS[1]=entry、KEYS[2]=gen；返回
+// {v,g}：缺失为 nil，字符串为 string（防御性接受 []byte/false）。WRONGTYPE
+// 由脚本内 redis.call 上抛（不再被 MGET 的 nil 吞掉），绝不把冲突键当 miss。
 // data==nil 表示条目不存在；gen=="" 表示无世代痕迹（与回填 Lua「缺失按
 // 空串」口径一致）。
 func (c *RedisCache[T]) snapshot(ctx context.Context, fullKey string) ([]byte, string, error) {
-	vals, err := c.client.MGet(ctx, fullKey, c.genKey(fullKey)).Result()
+	vals, err := snapshotPair.Run(ctx, c.client, []string{fullKey, c.genKey(fullKey)}).Slice()
 	if err != nil {
-		return nil, "", pkgerrors.Wrapf(err, "cache mget snapshot")
+		return nil, "", pkgerrors.Wrapf(err, "cache snapshot")
 	}
-	var data []byte
+	var data, gen []byte
 	if len(vals) > 0 {
-		switch v := vals[0].(type) {
-		case string:
-			data = []byte(v)
-		case []byte:
-			data = v
-		}
+		data = snapshotField(vals[0])
 	}
-	var gen string
 	if len(vals) > 1 {
-		switch v := vals[1].(type) {
-		case string:
-			gen = v
-		case []byte:
-			gen = string(v)
-		}
+		gen = snapshotField(vals[1])
 	}
-	return data, gen, nil
+	return data, string(gen), nil
+}
+
+// snapshotField 把 Lua 快照返回的元素归一为字节：nil/false 表示缺失（Lua
+// 的 GET 缺失返回 false，经 RESP 通常落成 nil，此处两者都防御）；string
+// 与 []byte 是正常值形态。其他类型按缺失处理（脚本只可能返回这几种）。
+func snapshotField(v any) []byte {
+	switch v := v.(type) {
+	case nil:
+		return nil
+	case bool:
+		// Lua false = 键不存在；true 不是 GET 的返回形态。
+		return nil
+	case string:
+		return []byte(v)
+	case []byte:
+		return v
+	default:
+		return nil
+	}
 }
 
 // GetBytes 获取原始字节数据（不经过序列化）。
@@ -345,8 +408,9 @@ func (c *RedisCache[T]) Set(ctx context.Context, key string, value *T) error {
 
 	// data#357：覆盖写同样推进世代（对齐 LocalCache #200「Del/覆盖写都
 	// 推进」口径）——在途回源不得穿越显式写。主写与 bump 在同一 Lua 脚本
-	// 内原子完成（1 RTT；两键同 slot，Cluster 下不再走 MULTI——P1-2）。
-	return c.setEntryWithGeneration(ctx, fullKey, data, c.effectiveTTL())
+	// 内原子完成（1 RTT；两键同 slot，Cluster 下不再走 MULTI——P1-2）；
+	// 分片形态下不可镜像键降级为无守卫单键 SET（P1-1）。
+	return c.setEntry(ctx, fullKey, data, c.effectiveTTL())
 }
 
 // effectiveTTL 返回本实例的生效 TTL（redisx#164，缺省口径单源）：
@@ -403,8 +467,9 @@ func (c *RedisCache[T]) SetWithTTL(ctx context.Context, key string, value *T, tt
 		return pkgerrors.Wrapf(err, "cache serialize")
 	}
 
-	// data#357：同 Set——显式写推进世代，主写与 bump 同一 Lua 脚本原子完成。
-	return c.setEntryWithGeneration(ctx, fullKey, data, ttl)
+	// data#357：同 Set——显式写推进世代，主写与 bump 同一 Lua 脚本原子完成；
+	// 分片形态下不可镜像键降级为无守卫单键 SET（P1-1）。
+	return c.setEntry(ctx, fullKey, data, ttl)
 }
 
 // SetRaw 设置原始字节数据（不经过序列化）。
@@ -424,47 +489,73 @@ func (c *RedisCache[T]) SetRaw(ctx context.Context, key string, data []byte, ttl
 		return pkgerrors.Newf("cache SetRaw: ttl 必须 > 0（得到 %s）——0 会经 go-redis 写成永久键，与 Set 的 24h 缺省口径冲突（#113/#172）", ttl)
 	}
 	// data#357：SetRaw 也是写面，同 Set 推进世代（裸字节写不豁免守卫契约；
-	// 主写与 bump 同一 Lua 脚本，P1-2）。
+	// 主写与 bump 同一 Lua 脚本，P1-2；不可镜像键降级单键 SET，P1-1）。
 	fullKey := c.fullKey(key)
-	return c.setEntryWithGeneration(ctx, fullKey, data, ttl)
+	return c.setEntry(ctx, fullKey, data, ttl)
 }
 
 // Del 删除缓存。
 func (c *RedisCache[T]) Del(ctx context.Context, key string) error {
 	ctx = contextx.OrBackground(ctx)
 	// data#357：失效留世代痕迹，在途回源不穿越（generation.go）。DEL 与
-	// bump 同一 Lua 脚本原子完成（P1-2：替代 MULTI/TxPipeline，两键同 slot）。
-	return c.delEntryWithGeneration(ctx, c.fullKey(key))
+	// bump 同一 Lua 脚本原子完成（P1-2：替代 MULTI/TxPipeline，两键同 slot）；
+	// 分片形态下不可镜像键降级为单键 DEL（P1-1）。
+	return c.delEntry(ctx, c.fullKey(key))
 }
 
 // DelBatch 批量删除缓存。
+//
 // 空 keys 为幂等 no-op（不报错）——Redis DEL 要求至少 1 个 key，裸 DEL
 // 会报 wrong number of arguments，此处显式短路对齐 cachetest 契约。
+//
+// **部分成功可观测**（v0.18.0 审计 P2-10）：仍用非事务 Pipeline 逐键执行
+// （go-redis 对 Cluster 按 slot 路由，同 slot 同批、跨 slot 自动分组），
+// 但返回的错误改为**逐命令聚合**（errors.Join，与根包 pipeline.ExecChecked
+// 的聚合先例同型），不再只透传 go-redis 的首条错误：任一键失败时返回非
+// nil，但**其余键可能已删除成功**（管道非事务、失败不回滚；单键脚本内
+// DEL 已执行而 bump 失败时同样如此）。错误按 `键名` 标注来源；Redis 协议
+// 无法区分「键原本不存在」与「已删除」，需要整体一致结果时直接**重试
+// 整批**即可——DEL 幂等，重复删除无副作用。传输级失败（命令未发出）时逐
+// 个 Cmd.Err 均为非 nil；若 execErr 非 nil 而逐条皆成功（理论不可达）仍
+// 兜底上抛，不吞错。
 func (c *RedisCache[T]) DelBatch(ctx context.Context, keys ...string) error {
 	ctx = contextx.OrBackground(ctx)
 	if len(keys) == 0 {
 		return nil
 	}
-	// data#357：逐键留世代痕迹，每个键一个「DEL + bump」Lua 脚本（脚本内
-	// 两键同 slot）。批量用**非事务** Pipeline：go-redis 对 Cluster 按 slot
-	// 路由（同 slot 同批、跨 slot 自动分组），修掉旧实现把 N 条目 + N gen
-	// 键塞进一个 MULTI 必然 ErrCrossSlot 的问题（P1-2）。
-	fullKeys := make([]string, len(keys))
-	tokens := make([]string, len(keys))
+	// data#357：可镜像键逐键留世代痕迹（每个键一个「DEL + bump」Lua 脚本，
+	// 脚本内两键同 slot）；分片形态下不可镜像键降级为单键 DEL（P1-1），
+	// 绝不产生跨 slot 的多键命令。
+	pipe := c.client.Pipeline()
+	cmds := make([]redis.Cmder, len(keys))
 	for i, key := range keys {
-		fullKeys[i] = c.fullKey(key)
+		fullKey := c.fullKey(key)
+		if !c.generationMirrorable(fullKey) {
+			c.warnGenerationDegraded()
+			cmds[i] = pipe.Del(ctx, fullKey)
+			continue
+		}
 		token, err := newGenerationToken()
 		if err != nil {
 			return pkgerrors.Wrapf(err, "cache generation token")
 		}
-		tokens[i] = token
+		cmds[i] = pipe.Eval(ctx, delWithGenerationSource, []string{fullKey, c.genKey(fullKey)}, token, ttlMillis(genTTL))
 	}
-	pipe := c.client.Pipeline()
-	for i, fullKey := range fullKeys {
-		pipe.Eval(ctx, delWithGenerationSource, []string{fullKey, c.genKey(fullKey)}, tokens[i], ttlMillis(genTTL))
+	_, execErr := pipe.Exec(ctx)
+
+	errs := make([]error, 0, len(cmds))
+	for i, cmd := range cmds {
+		if err := cmd.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("cache delbatch %q: %w", c.fullKey(keys[i]), err))
+		}
 	}
-	_, err := pipe.Exec(ctx)
-	return err
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	if execErr != nil {
+		return fmt.Errorf("cache delbatch: %w", execErr)
+	}
+	return nil
 }
 
 // MGet 批量获取（管道一次往返，契约见 pkg/cache.BatchGetter——缺席语义

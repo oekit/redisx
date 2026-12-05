@@ -2,12 +2,13 @@ package cache
 
 import (
 	"context"
-	"encoding/hex"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/oekit/logx"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -30,8 +31,10 @@ type recordingClient struct {
 	getCalls        []string
 	txPipelineCalls int
 
-	// beforeMGet 在每次 MGET 转发前同步执行（确定性交错钩子）。
-	beforeMGet func()
+	// beforeSnapshot 在每次**快照脚本**（唯一无 ARGV 的脚本调用）转发前
+	// 同步执行（确定性交错钩子）。写脚本带 ARGV，不会触发本钩子，避免
+	// 钩子内并发写导致 sync.Once 递归死锁。
+	beforeSnapshot func()
 }
 
 func (r *recordingClient) record(keys []string, args []any) {
@@ -70,12 +73,6 @@ func (r *recordingClient) countGet() int {
 	return len(r.getCalls)
 }
 
-func (r *recordingClient) mgetKeys() [][]string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([][]string(nil), r.mgetCalls...)
-}
-
 func (r *recordingClient) Get(ctx context.Context, key string) *redis.StringCmd {
 	r.mu.Lock()
 	r.getCalls = append(r.getCalls, key)
@@ -84,22 +81,28 @@ func (r *recordingClient) Get(ctx context.Context, key string) *redis.StringCmd 
 }
 
 func (r *recordingClient) MGet(ctx context.Context, keys ...string) *redis.SliceCmd {
-	if r.beforeMGet != nil {
-		r.beforeMGet()
-	}
 	r.mu.Lock()
 	r.mgetCalls = append(r.mgetCalls, append([]string(nil), keys...))
 	r.mu.Unlock()
 	return r.UniversalClient.MGet(ctx, keys...)
 }
 
+// maybeSnapshotHook 在无 ARGV 的脚本调用（仅快照脚本）前触发钩子。
+func (r *recordingClient) maybeSnapshotHook(args []any) {
+	if len(args) == 0 && r.beforeSnapshot != nil {
+		r.beforeSnapshot()
+	}
+}
+
 func (r *recordingClient) Eval(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	r.record(keys, args)
+	r.maybeSnapshotHook(args)
 	return r.UniversalClient.Eval(ctx, script, keys, args...)
 }
 
 func (r *recordingClient) EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
 	r.record(keys, args)
+	r.maybeSnapshotHook(args)
 	return r.UniversalClient.EvalSha(ctx, sha1, keys, args...)
 }
 
@@ -131,7 +134,7 @@ func newRecordingClient(t *testing.T, client redis.UniversalClient) *recordingCl
 	t.Helper()
 	rec := &recordingClient{UniversalClient: client}
 	ctx := context.Background()
-	for _, src := range []string{setWithGenerationSource, delWithGenerationSource, backfillIfUnchangedSource} {
+	for _, src := range []string{snapshotPairSource, setWithGenerationSource, delWithGenerationSource, backfillIfUnchangedSource} {
 		if err := rec.ScriptLoad(ctx, src).Err(); err != nil {
 			t.Fatalf("script preload: %v", err)
 		}
@@ -332,12 +335,12 @@ func TestWritePaths_NoTagPrefix_SameSlot(t *testing.T) {
 	}
 }
 
-// TestGeneration_RandomTokenShortTTL P2-1：bump 写随机 token（十六进制），
-// genTTL 从 48h 降到 10min 量级；两次 bump token 不同，gen 过期后条目仍在
-// （不再为每次写续期 48h 键）。
+// TestGeneration_RandomTokenShortTTL P2-1 + P1-3：bump 写随机**十进制**
+// token（旧写者 INCR 兼容形态），genTTL 为 1h 量级；两次 bump token 不同，
+// gen 过期后条目仍在（不再为每次写续期 48h 键）。
 func TestGeneration_RandomTokenShortTTL(t *testing.T) {
 	client, mr := newTestRedisClient(t)
-	c := NewRedisCache[testUser](client, RedisConfig[testUser]{Prefix: "g:", TTL: time.Hour})
+	c := NewRedisCache[testUser](client, RedisConfig[testUser]{Prefix: "g:", TTL: 2 * time.Hour, Logger: logx.Nop()})
 	ctx := context.Background()
 
 	if err := c.Set(ctx, "k", &testUser{ID: 1, Name: "v1"}); err != nil {
@@ -348,17 +351,12 @@ func TestGeneration_RandomTokenShortTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gen key: %v", err)
 	}
-	if len(tok1) != genTokenBytes*2 {
-		t.Fatalf("gen token 长度 = %d, want %d 十六进制字符（随机 token，非 INCR 计数）", len(tok1), genTokenBytes*2)
-	}
-	if _, decErr := hex.DecodeString(tok1); decErr != nil {
-		t.Fatalf("gen token 不是十六进制: %q (%v)", tok1, decErr)
-	}
+	assertDecimalToken(t, tok1)
 	if ttl := mr.TTL(gk); ttl <= 0 || ttl > genTTL {
 		t.Fatalf("gen TTL = %v, want (0, %v]", ttl, genTTL)
 	}
-	if ttl := mr.TTL(c.fullKey("k")); ttl <= 0 || ttl > time.Hour {
-		t.Fatalf("entry TTL = %v, want (0, 1h]", ttl)
+	if ttl := mr.TTL(c.fullKey("k")); ttl <= 0 || ttl > 2*time.Hour {
+		t.Fatalf("entry TTL = %v, want (0, 2h]", ttl)
 	}
 
 	if err = c.Set(ctx, "k", &testUser{ID: 2, Name: "v2"}); err != nil {
@@ -372,13 +370,114 @@ func TestGeneration_RandomTokenShortTTL(t *testing.T) {
 		t.Fatalf("两次 bump 的 token 相同（%q）——随机 token 断言失败", tok1)
 	}
 
-	// 短 TTL：10min 后 gen 自然过期，条目（1h）仍在。
+	// genTTL（1h）后 gen 自然过期，条目（2h）仍在。
 	mr.FastForward(genTTL + time.Second)
 	if mr.Exists(gk) {
 		t.Fatal("gen 键应在 genTTL 后过期（48h 存储放大应已消除）")
 	}
 	if !mr.Exists(c.fullKey("k")) {
 		t.Fatal("条目键不得随 gen TTL 过期")
+	}
+}
+
+// assertDecimalToken 钉住世代 token 的形态契约（P1-3）：纯十进制数字串、
+// 非零、≤17 位、落在 56 位掩码内——旧写者（≤v0.16.x）的 INCR 因此可成功。
+func assertDecimalToken(t *testing.T, tok string) {
+	t.Helper()
+	if tok == "" {
+		t.Fatal("世代 token 为空")
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			t.Fatalf("世代 token %q 含非十进制数字字符（旧写者 INCR 会报错）", tok)
+		}
+	}
+	n, err := strconv.ParseUint(tok, 10, 64)
+	if err != nil {
+		t.Fatalf("世代 token %q 不是合法无符号整数: %v", tok, err)
+	}
+	if n == 0 {
+		t.Fatalf("世代 token 不得为 0（会与「无世代」空串混淆）: %q", tok)
+	}
+	if n > genTokenMask {
+		t.Fatalf("世代 token %q 超出 56 位掩码 %#x", tok, uint64(genTokenMask))
+	}
+	if len(tok) > 17 {
+		t.Fatalf("世代 token %q 长度 %d，超过 17 位十进制上限", tok, len(tok))
+	}
+}
+
+// TestNewGenerationToken_DecimalShape 直接钉住 token 生成器：全数字、非零、
+// 两次不同（格式回归；随机源失败路径无法在单测中注入）。
+func TestNewGenerationToken_DecimalShape(t *testing.T) {
+	a, err := newGenerationToken()
+	if err != nil {
+		t.Fatalf("newGenerationToken: %v", err)
+	}
+	assertDecimalToken(t, a)
+	b, err := newGenerationToken()
+	if err != nil {
+		t.Fatalf("newGenerationToken second: %v", err)
+	}
+	assertDecimalToken(t, b)
+	if a == b {
+		t.Fatalf("两次生成的 token 相同: %q", a)
+	}
+}
+
+// TestGenerationToken_OldWriterINCRInterop P1-3 互操作回归：滚动升级期
+// 旧写者（≤v0.16.x）对未打 tag 键的 gen 做 INCR。十进制 token 让 INCR
+// 成功 +1（不再运行期报错导致「主值生效、gen 不 bump」的守卫盲区）；
+// 新读者回填比对必然不等 ⇒ 放弃回填（安全方向）。
+//
+// 确定性用例：新写者落 token → 删条目保留 gen（制造 miss 快照）→ Source
+// 内模拟旧写者 INCR → 回填必须被放弃（条目不得被旧值写回）。
+func TestGenerationToken_OldWriterINCRInterop(t *testing.T) {
+	client, mr := newTestRedisClient(t)
+	ctx := context.Background()
+	// 先用同配置的探针实例推导 gen 键名（nil client 不发命令），避免
+	// Source 闭包自引用缓存实例。
+	probe := NewRedisCache[testUser](nil, RedisConfig[testUser]{Prefix: "compat:"})
+	gk := probe.genKey(probe.fullKey("k"))
+	c := NewRedisCache[testUser](client, RedisConfig[testUser]{
+		Prefix: "compat:",
+		TTL:    time.Hour,
+		Logger: logx.Nop(),
+		Source: func(context.Context, string) (*testUser, error) {
+			// 模拟旧写者在 MULTI 内对 gen 做 INCR（旧实现的自增计数）。
+			if _, err := mr.Incr(gk, 1); err != nil {
+				t.Fatalf("旧写者 INCR 十进制 token 失败（兼容性回归）: %v", err)
+			}
+			return &testUser{Name: "stale"}, nil
+		},
+	})
+	if err := c.Set(ctx, "k", &testUser{Name: "v1"}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	tok, err := mr.Get(gk)
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	assertDecimalToken(t, tok)
+	mr.Del(c.fullKey("k"))
+
+	got, err := c.GetOrLoad(ctx, "k")
+	if err != nil {
+		t.Fatalf("GetOrLoad: %v", err)
+	}
+	if got == nil || got.Name != "stale" {
+		t.Fatalf("Source 产物应照常返回: %+v", got)
+	}
+	// 旧写者 INCR 成功 ⇒ 世代已变 ⇒ 回填必须放弃（不得写回旧值）。
+	if mr.Exists(c.fullKey("k")) {
+		t.Fatal("旧写者 INCR 后新读者回填未被放弃——世代比对假放行（P1-3 盲区）")
+	}
+	after, err := mr.Get(gk)
+	if err != nil {
+		t.Fatalf("gen after INCR: %v", err)
+	}
+	if after == tok {
+		t.Fatalf("模拟旧写者的 INCR 未生效（token %q 未变）", tok)
 	}
 }
 
@@ -510,9 +609,14 @@ func TestWriteAndBackfill_SubMillisecondTTLClamped(t *testing.T) {
 		t.Fatalf("Del: %v", err)
 	}
 
-	var backfills, sets, dels int
+	var backfills, sets, dels, snapshots int
 	for _, call := range rec.calls() {
 		switch len(call.args) {
+		case 0: // snapshot: KEYS=[entry, gen]（P1-4 双键脚本）
+			snapshots++
+			if len(call.keys) != 2 {
+				t.Fatalf("快照脚本 KEYS = %v, want 2", call.keys)
+			}
 		case 3: // backfill: genBefore, value, PX ms
 			backfills++
 			if call.args[2] != int64(1) {
@@ -532,7 +636,7 @@ func TestWriteAndBackfill_SubMillisecondTTLClamped(t *testing.T) {
 			t.Fatalf("未知脚本参数形态: %+v", call)
 		}
 	}
-	if backfills != 1 || sets != 2 || dels != 1 {
-		t.Fatalf("脚本调用计数 backfills=%d sets=%d dels=%d, want 1/2/1", backfills, sets, dels)
+	if snapshots != 1 || backfills != 1 || sets != 2 || dels != 1 {
+		t.Fatalf("脚本调用计数 snapshots=%d backfills=%d sets=%d dels=%d, want 1/1/2/1", snapshots, backfills, sets, dels)
 	}
 }

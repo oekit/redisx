@@ -43,12 +43,33 @@
 // （2026-12-04 深度审计裁决保留：旧写侧 TTL=cfg.TTL 缺省 24h/SetWithTTL
 // 任意值，滚动升级窗口未关闭，本兼容至少保留至 0.18/1.0。）
 //
-// 回填世代守卫（data#357，v0.17.0 审计修订）：GetOrLoad 在 miss 时用单次
-// MGET 取「条目 + 世代键」的同一时刻快照，回填经 Lua 比对随机 token——
-// Source 执行期间的写后失效不会被回填旧值穿越。世代键由 genKey 推导为
-// gen:{<hash-tag>}:<fullKey>（条目键自带 tag）或 gen:{<fullKey>}（无 tag），
-// Cluster 下与条目键同 slot；写路径每键一个「主写 + bump」Lua 脚本，不再
-// 使用 MULTI/TxPipeline。Prefix/键请勿使用不平衡的 '}'（无有效 tag 却含
-// '}' 时无法镜像 slot，Cluster 下写脚本会被 CROSSSLOT 拒绝）。实现细节、
-// genTTL 与升级说明见 generation.go。
+// 回填世代守卫（data#357，v0.17.0 审计修订 + v0.18.0 硬化）：GetOrLoad 在
+// miss 时用**一次同 slot 双键 Lua 脚本**取「条目 + 世代键」的同一时刻快照
+// （v0.18.0 P1-4：MGET 对非 string 键返回 nil，会把 WRONGTYPE 冲突当 miss
+// 并 SET 覆盖；Lua GET 的脚本错误直接上抛，冲突键不覆盖），回填经 Lua
+// 比对随机 token——Source 执行期间的写后失效不会被回填旧值穿越。世代键由
+// genKey 推导为 gen:{<hash-tag>}:<fullKey>（条目键自带 tag）或
+// gen:{<fullKey>}（无 tag）。
+//
+// Cluster slot 安全（v0.18.0 P1-1）：守卫脚本要求条目键与世代键同 slot。
+// **可镜像**判据 = 条目键含非空 hash tag，或**不含 '}'**（只有不平衡 '{'
+// 也可——末尾追加 '}' 后 tag 恰为全键字节）；满足者可保证 gen 键同 slot。
+// **不可镜像**形态包括空键（""）与含 '}' 但无有效 tag：空 tag
+// （"auth{}:u1"、"x{}{y}"）或游离 '}'（"a}b"）——任何包装都无法镜像。
+// 分片形态（*redis.ClusterClient/*redis.Ring，经 internal/redisslot.IsSharded
+// 判定）下这些键降级为**无守卫单键路径**：读走单 GET、回填直接 SET、写走
+// 单键 SET、删走单键 DEL（DelBatch 逐键选择）——以上守卫/降级路径绝不发
+// 跨 slot 多键命令（不再由服务端 CROSSSLOT 拒绝，也不会阻断读路径）；代价
+// 是该键的「写后失效 vs 在途回源」守卫不生效，实例首次遇到时 Warn 一次
+// 提示改 key 形态。单机/哨兵/主从不降级，语义与旧版一致。注意 IsSharded
+// 识别的是 *redis.ClusterClient/*redis.Ring 本体；自封装的 UniversalClient
+// 包装器不会被识别，分片部署请直接使用官方客户端类型。
+//
+// 世代 token 为随机十进制数字串（8 字节随机取低 56 位、|1 非零，≤17 位）：
+// 既避免计数过期重置的「假相等」，又让滚动升级期旧写者（≤v0.16.x）的 INCR
+// 成功 +1 而非运行期报错（新读者比对不等 ⇒ 安全方向）。**带 tag 的 Prefix
+// 下新旧 gen 键名分叉仍是盲区**（旧 gen:{<fullKey>} vs 新
+// gen:{<tag>}:<fullKey>），此类部署必须整批升级，不要长时间混跑。genTTL
+// 为 1h（判据见 generation.go：裸 Source 应 <1h，装饰器路径被 pkg
+// singleflight 30s 封住）。实现细节与升级说明见 generation.go。
 package cache
