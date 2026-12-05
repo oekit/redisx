@@ -1,3 +1,7 @@
+## [v0.18.1] — 2026-12-05
+
+- test: 测试硬化波（v0.19.0）——8 个 fuzz/属性目标各 10s 实跑约 1800 万 execs 零缺陷（redisslot 槽位/镜像不变量、snapshotField/decodeEntry、semaphoreOwnerKey、毫秒护栏）；distlock 不稳定测试 time.Sleep 28→6（全仓 47→25），引入退出确认协议 drained 与 tick/lifetime 注入（未导出、零值安全，生产走真实 Ticker/Timer 逐分支不变）替代观察窗猜测；顺带修复旧用例 watchdog 泄漏。附热路径 benchmark 基线（Locker/Semaphore/Cache/PeriodLimit，不设阈值门禁）。无 API/行为变更。
+
 ## [v0.18.0] — 2026-12-05
 
 - **BREAKING**（Cluster/Ring 行为收口，深度对抗复审 P1-1）：多键原子路径的「同 slot」从字符串构造承诺改为运行期实算（CRC16-XMODEM % 16384 + hash-tag 语义复刻，`internal/redisslot`）。不可镜像形态（空 tag `{}`、含 `}` 无有效 tag、空 key）在分片部署下：`distlock.Semaphore` 前置返回新哨兵 `ErrKeyNotClusterSafe`（信号量必须原子访问 ZSET+owner 两键，无法降级）；`cache` 自动降级为无守卫单键路径并首次 Warn 一次（不再 CROSSSLOT；需要失效守卫请使用带非空 `{tag}` 或不含 `}` 的键）。单机/哨兵/主从行为不变。
