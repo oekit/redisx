@@ -3,6 +3,9 @@ package distlock
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
+	"math/rand"
 	"sync"
 	"time"
 
@@ -78,8 +81,15 @@ type RedisLocker struct {
 	prefix              string
 	gracefulDegradation bool
 	retryInterval       time.Duration
-	onLock              func(key string, acquired bool, err error)
-	onUnlock            func(key string, err error)
+	// retryJitter 是 Lock 重试等待的抖动比例（v0.19.0，[WithRetryJitter]）：
+	// 0 = 不抖动（默认，行为与 v0.18 一致）；(0,1) = interval×(1±ratio)
+	// 均匀随机（见 [RedisLocker.retryDelay]）。
+	retryJitter float64
+	// jitter 是 [0,1) 均匀随机源，缺省 math/rand.Float64；测试可注入确定值
+	// （仅在 retryJitter>0 时被调用）。
+	jitter   func() float64
+	onLock   func(key string, acquired bool, err error)
+	onUnlock func(key string, err error)
 	// onLockLost 是自动续期丢失锁/放弃续期的回调（#257，WithOnLockLost）：
 	// 在 watchdog goroutine 内同步触发，应用可据此取消长临界区工作或把
 	// 健康检查转 red——丢锁后继续执行会与新持有者并发（静默脑裂）。
@@ -128,6 +138,37 @@ func WithRetryInterval(d time.Duration) RedisLockerOption {
 		}
 		l.retryInterval = d
 	}
+}
+
+// WithRetryJitter 给 Lock 的重试等待加均匀随机抖动（v0.19.0）。
+//
+// 基准 interval 取 [WithRetryInterval]（默认 100ms）；启用后每次实际等待为
+//
+//	interval × (1 + ratio × (2u - 1)),  u ∈ [0,1) 均匀随机
+//
+// 即落在 interval×(1-ratio) 到 interval×(1+ratio) 之间（±ratio）。用途是
+// 打散同批实例的重试节奏：固定间隔会让同时启动的多个实例始终同相重试，
+// 形成周期性尖峰；抖动后各自的等待错开，锁释放后的争抢更平滑。
+//
+// ratio 合法范围 [0,1)：
+//   - 0（默认/未设置）：不抖动，等待恒为 interval，行为与 v0.18 完全一致；
+//   - (0,1)：抖动幅度，越接近 1 等待区间越宽（下限仍恒为正）。
+//
+// 超范围（ratio<0、ratio>=1、NaN/±Inf）在**构造期 panic**：选项族是
+// func(*RedisLocker) 无 error 返回值，静默忽略会让「以为抖动已生效」的
+// 配置无声漂移；这与 [WithRetryInterval] 对非正值的「忽略保留默认」口径
+// 不同——非正 interval 有过得去的安全缺省可回落，非法 ratio 没有能保持
+// 调用方意图的缺省，属于编程错误，按本仓构造期 fail-fast 惯例直接 panic。
+//
+// 抖动只改变重试节奏，**不改变 timeout 的严格上界语义**（#178）：到点后
+// 不再投递新的抢锁尝试；启用抖动时单次等待还会按剩余 timeout 截断，不会
+// 因抖动放大而睡过 deadline（ratio=0 保持 v0.18 的固定间隔形态，见
+// [RedisLocker.Lock]）。
+func WithRetryJitter(ratio float64) RedisLockerOption {
+	if math.IsNaN(ratio) || ratio < 0 || ratio >= 1 {
+		panic(fmt.Sprintf("distlock: WithRetryJitter ratio must be in [0,1), got %v", ratio))
+	}
+	return func(l *RedisLocker) { l.retryJitter = ratio }
 }
 
 // WithLogger 注入 per-instance 日志（#120，与 oagentkit sqllease 的
@@ -213,6 +254,7 @@ func NewRedisLocker(client redis.UniversalClient, opts ...RedisLockerOption) *Re
 		client:        client,
 		prefix:        "lock",
 		retryInterval: defaultRetryInterval,
+		jitter:        rand.Float64,
 		log:           logx.Delegating("distlock"),
 	}
 	for _, opt := range opts {
@@ -410,12 +452,65 @@ func (l *RedisLocker) Renew(ctx context.Context, key, ownerID string, ttlDur tim
 	return result == 1, nil
 }
 
+// retryDelay 返回 Lock 本次重试的基准等待（含 [WithRetryJitter] 抖动）。
+//
+//   - retryInterval 非正时兜底为 defaultRetryInterval（结构体字段可被同包
+//     代码直接改写，不能把 time.NewTimer 的非法间隔带进 Lock 循环）；
+//   - retryJitter=0：直接返回 interval，**不调用随机源**——默认路径与
+//     v0.18 的固定间隔等价，注入 jitter 也无法影响（避免下游误以为默认
+//     已有抖动）；
+//   - retryJitter∈(0,1)：interval×(1+ratio×(2u-1))，u 由 l.jitter 提供
+//     （缺省 math/rand.Float64）。
+//
+// 注入源返回 NaN/越界值或极端 interval 乘法溢出导致非正结果时兜底回
+// interval：宁可退化为固定间隔，也不把负/零等待交给 Lock 造成忙等。
+func (l *RedisLocker) retryDelay() time.Duration {
+	interval := l.retryInterval
+	if interval <= 0 {
+		interval = defaultRetryInterval
+	}
+	if l.retryJitter <= 0 {
+		return interval
+	}
+	u := rand.Float64()
+	if l.jitter != nil {
+		u = l.jitter()
+	}
+	d := time.Duration(float64(interval) * (1 + l.retryJitter*(2*u-1)))
+	if d <= 0 {
+		return interval
+	}
+	return d
+}
+
+// retryWait 把 [RedisLocker.retryDelay] 的等待按 timeout **剩余时间**截断：
+// 抖动会把等待放大到 interval×(1+ratio)，剩余 timeout 更短时按剩余睡，
+// 避免「睡过 deadline 才醒来封口」把 Lock 的返回时间再往后拖。剩余非正
+// 时返回 0（调用方应在等待前完成 deadline 封口检查）。
+func (l *RedisLocker) retryWait(remaining time.Duration) time.Duration {
+	d := l.retryDelay()
+	if remaining <= 0 {
+		return 0
+	}
+	if d > remaining {
+		return remaining
+	}
+	return d
+}
+
 // Lock 带超时重试地获取分布式锁（阻塞直到成功或超时）。
-// 重试间隔由 WithRetryInterval 配置（默认 100ms）。
+// 重试间隔由 WithRetryInterval 配置（默认 100ms）；[WithRetryJitter] 可给
+// 该间隔加 ±ratio 的均匀随机抖动（默认关闭，ratio=0 时等待恒为 interval）。
 // timeout 是**严格上界**（redisx#178，与 etcdx 侧 context.WithTimeout 的
 // 封顶语义对齐）：到点后不再投递新的抢锁尝试，锁即便在超时后才变为可获取
 // 也返回 ErrLockTimeout——「超时后返回成功」不存在。timeout=0 仍保留一次
 // 非阻塞尝试（两后端对齐面，同 etcdx）。
+//
+// 抖动只打散同批实例的重试节奏，不改变上述 timeout 语义：启用抖动时单次
+// 等待按剩余 timeout 截断（见 [RedisLocker.retryWait]），不会因放大抖动而
+// 越过 deadline；ratio=0 保持 v0.18 的固定间隔形态（睡满一个 interval 后
+// 醒来封口返回 ErrLockTimeout，#178 的回归时间形态不变）。
+//
 // 如果启用了自动续期，成功获取锁后会启动续期 goroutine
 // （由 TryLock 统一负责，避免同一把锁重复启动续期，#33）。
 // 返回 (ownerID, nil) 表示成功。
@@ -432,14 +527,6 @@ func (l *RedisLocker) Lock(ctx context.Context, key string, ttl time.Duration, t
 	}
 
 	deadline := time.Now().Add(timeout)
-	// 兜底：非正间隔会让 time.NewTicker 直接 panic。WithRetryInterval 已
-	// 过滤非正值，这里再兜一层（结构体字段可被同包代码直接改写）。
-	interval := l.retryInterval
-	if interval <= 0 {
-		interval = defaultRetryInterval
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 
 	for {
 		ownerID, err := l.TryLock(ctx, key, ttl)
@@ -459,10 +546,22 @@ func (l *RedisLocker) Lock(ctx context.Context, key string, ttl time.Duration, t
 			return "", ErrLockTimeout
 		}
 
+		// 等待统一经 retryDelay 取基准（ratio=0 恰为 interval；>0 时
+		// interval×(1±ratio) 均匀随机）。抖动放大等待时按剩余 timeout 截断；
+		// ratio=0 不做截断，保留 v0.18 固定间隔的历史时间形态（#178 用例钉住
+		// 「睡满一个 interval 后醒来封口」）。两条路径每轮只取一次随机值。
+		var wait time.Duration
+		if l.retryJitter > 0 {
+			wait = l.retryWait(time.Until(deadline))
+		} else {
+			wait = l.retryDelay()
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return "", ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 		}
 
 		// redisx#178：睡醒后若已越过 deadline，下一轮抢锁投递前封口——
