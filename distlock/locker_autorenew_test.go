@@ -38,9 +38,9 @@ func TestStartAutoRenew_MaxLifetimeUnlimited(t *testing.T) {
 // #39 补强说明：本用例此前用 miniredis 的 FastForward 推进时钟，而 FastForward
 // 会直接删掉过期 key ⇒ 续期 goroutine 随后因 key 不存在而退出 ⇒
 // 「安全网是死代码」的实现同样能通过本用例（假绿）。
-// 改用 ClockTTL（TTL 随真实时钟递减）且不做 FastForward：
-// 修复前续期一直把 TTL 刷新回满值 ⇒ key 永远存活 ⇒ 用例红；
-// 修复后续期在 maxAutoRenew 处停止 ⇒ TTL 自然耗尽 ⇒ key 过期 ⇒ 用例绿。
+// 现在改用 ClockTTL + drained：安全网到点由 drained 关闭确定（修复前计时器
+// 被提前 Stop ⇒ drained 永不关闭 ⇒ 3s 超时红）；随后 SetTime 前推虚拟时钟，
+// 续期已停 ⇒ TTL 立即耗尽 ⇒ key 过期 ⇒ 用例绿。全程不依赖真实 TTL 倒计时。
 func TestAutoRenew_MaxLifetimeExpiry(t *testing.T) {
 	mr := miniredis.RunT(t)
 	mr.ClockTTL(true) // TTL 随真实时钟递减（不再依赖 FastForward 删 key）
@@ -60,13 +60,19 @@ func TestAutoRenew_MaxLifetimeExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
+	st := watchdogState(t, &l.locks, "m3-key")
 	if !mr.Exists("lock:m3-key") {
 		t.Fatal("expected lock key to exist")
 	}
 
-	// 越过最大生命周期（220ms）+ 一个 TTL（300ms）后，锁必须已过期：
-	// 续期停止 ⇒ TTL 自然耗尽 ⇒ key 被回收。
-	time.Sleep(900 * time.Millisecond)
+	// 安全网到点的确定性判据：drained 关闭 = 220ms 计时器真的触发、续期
+	// goroutine 已退出且在途续期已返回。若 #39 回归（计时器被提前 Stop），
+	// drained 永不关闭 → 3s 超时失败（原实现靠 Sleep(900ms) 等真实 TTL）。
+	waitDrained(t, st)
+
+	// 续期已停：把 miniredis 虚拟时钟前推越过一个 TTL（ClockTTL 在数据库
+	// 访问时结算），key 立即到期——不再依赖墙钟流逝，慢调度不会假失败。
+	mr.SetTime(time.Now().Add(2 * time.Second))
 	if mr.Exists("lock:m3-key") {
 		t.Error("expected lock to expire after max auto-renew lifetime (renewal must stop)")
 	}
@@ -84,6 +90,11 @@ func TestAutoRenew_MaxLifetimeExpiry(t *testing.T) {
 // 这条断言直接盯「goroutine 是否还活着」，与「key 是否过期」正交：
 // 修复前计时器在 startAutoRenew 返回瞬间就被 defer Stop ⇒ 安全网永不触发 ⇒
 // 续期命令持续发出 ⇒ 本用例红。
+//
+// 确定性判据（原实现 Sleep(500ms) 取基线 + Sleep(300ms) 等值断言）：
+// 等 [lockState.drained] 关闭——它只在 watchdog goroutine 的所有退出分支
+// 生效，关闭即「安全网已触发、goroutine 已退出、在途续期已返回」。若计时器
+// 被提前 Stop（#39 缺陷），drained 永不关闭 → 3s 超时失败。
 func TestAutoRenew_MaxLifetimeStopsRenewal(t *testing.T) {
 	mr := miniredis.RunT(t)
 	mr.ClockTTL(true)
@@ -100,22 +111,22 @@ func TestAutoRenew_MaxLifetimeStopsRenewal(t *testing.T) {
 	if _, err := l.Lock(ctx, "renew-stop-key", time.Second, time.Second); err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
+	st := watchdogState(t, &l.locks, "renew-stop-key")
 
-	// 等安全网到期（220ms）并留出余量，让续期 goroutine 走完退出分支。
-	time.Sleep(500 * time.Millisecond)
-	before := mr.CommandCount()
-
-	// 观察窗口覆盖多个续期间隔：若 goroutine 仍在续期，命令数必然增长。
-	time.Sleep(300 * time.Millisecond)
-	after := mr.CommandCount()
-
-	if after != before {
-		t.Errorf("auto renew goroutine still running after max lifetime: commands %d -> %d", before, after)
+	waitDrained(t, st) // 安全网到期 ⇒ goroutine 退出（在途续期已返回，计数不再变化）
+	if _, ok := l.locks.Load("renew-stop-key"); ok {
+		t.Error("state entry must be removed when the watchdog exits after max lifetime (#257)")
 	}
 }
 
 // TestAutoRenew_UnlimitedKeepsLock 验证负值 = 不限制（兼容旧行为）：
-// 在观察窗口内锁始终被续期保活。
+// 续期持续在转、锁始终被保活。
+//
+// 确定性判据（原实现 300ms 循环每 20ms 断言 key 存在）：等两次续期命令
+// 真正到达 Redis（计数增长），断言锁仍在且 TTL 被刷新回满值，状态表的
+// watchdog 仍在——「持续续期」不再依赖固定观察窗。miniredis 的 TTL 默认
+// 不随墙钟递减，固定窗口内的 Exists 断言本就无法区分「续期生效」与
+// 「key 还没被清理」。
 func TestAutoRenew_UnlimitedKeepsLock(t *testing.T) {
 	mr := miniredis.RunT(t)
 	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -133,21 +144,27 @@ func TestAutoRenew_UnlimitedKeepsLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
+	st := watchdogState(t, &l.locks, "unlimited-key")
 
-	// 观察 300ms：TTL 只有 200ms，若续期停止 key 会过期；
-	// 不限制模式下应始终存活。
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if !mr.Exists("lock:unlimited-key") {
-			t.Fatal("expected lock to be kept alive with unlimited renew (negative option)")
-		}
-		time.Sleep(20 * time.Millisecond)
+	first := mr.CommandCount()
+	waitCommandCountAbove(t, mr, first)
+	if !mr.Exists("lock:unlimited-key") {
+		t.Fatal("expected lock to be kept alive with unlimited renew (negative option)")
+	}
+	if ttl := mr.TTL("lock:unlimited-key"); ttl != 200*time.Millisecond {
+		t.Fatalf("auto renew must refresh the lock TTL back to 200ms, got %v", ttl)
+	}
+	second := mr.CommandCount()
+	waitCommandCountAbove(t, mr, second) // 续期持续在转，未到安全网
+	if _, ok := l.locks.Load("unlimited-key"); !ok {
+		t.Fatal("watchdog state must stay registered under unlimited auto renew")
 	}
 
 	// 收尾：解锁并等待续期 goroutine 退出，避免泄漏影响后续测试
 	if uerr := l.Unlock(ctx, "unlimited-key", ownerID); uerr != nil {
 		t.Errorf("Unlock: %v", uerr)
 	}
+	waitDrained(t, st)
 }
 
 // --- M4: Unlock 的 LoadAndDelete-first 竞态修复 ---

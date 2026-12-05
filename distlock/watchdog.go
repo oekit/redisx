@@ -18,6 +18,14 @@ type lockState struct {
 	stopChan chan struct{}
 	cancel   context.CancelFunc
 	once     sync.Once
+	// drained 在续期 goroutine 退出（所有退出分支）时关闭，drainOnce 保证
+	// 重复启动/停止下只关闭一次。这是给测试的**退出确认协议**：drained 关闭
+	// 即意味着「该 watchdog 不再发起任何续期命令、且在途续期调用已返回」，
+	// 测试可据此断言「停后命令数不再增长」而无需用固定 sleep 猜观察窗口。
+	// 生产路径零值不参与任何判定；直接构造 lockState 的单测可留 nil
+	// （closeDrained 跳过）。
+	drained   chan struct{}
+	drainOnce sync.Once
 }
 
 // renewWatchdog 是自动续期 watchdog 状态机的**包内单源**（#159）：RedisLocker
@@ -54,6 +62,12 @@ type renewWatchdog struct {
 	// 身份校验，窗口期新持有者换入的 state 不会被误删。可为 nil（单测
 	// 直接构造 watchdog 时）。
 	cleanup func()
+	// ticks 与 lifetime 是测试注入的驱动源（nil 时分别使用真实
+	// time.Ticker / time.Timer）：单测可手动发一个 tick 或关闭 lifetime
+	// 通道，精确控制「第几次续期」「安全网到点」的时序，不依赖墙钟。
+	// 生产路径两者恒为 nil，行为与注入前逐分支一致。
+	ticks    <-chan time.Time
+	lifetime <-chan time.Time
 }
 
 // newRenewWatchdog 创建续期 watchdog 并把新状态原子换入 m。mapKey 是状态表的
@@ -66,7 +80,12 @@ type renewWatchdog struct {
 // 本人的，停掉旧续期是安全的。
 func newRenewWatchdog(m *sync.Map, mapKey, ownerID string) *renewWatchdog {
 	renewCtx, cancel := context.WithCancel(context.Background())
-	st := &lockState{ownerID: ownerID, stopChan: make(chan struct{}), cancel: cancel}
+	st := &lockState{
+		ownerID:  ownerID,
+		stopChan: make(chan struct{}),
+		cancel:   cancel,
+		drained:  make(chan struct{}),
+	}
 	if old, ok := m.Swap(mapKey, st); ok {
 		if prev, ok := old.(*lockState); ok {
 			stopState(prev)
@@ -90,8 +109,21 @@ func (w *renewWatchdog) startAutoRenew() {
 	renewCtx := w.renewCtx
 
 	async.GoSafe(func() {
-		ticker := time.NewTicker(w.interval)
-		defer ticker.Stop()
+		// 退出确认协议：无论从哪个分支返回，drained 都在 goroutine 真正
+		// 退出时关闭；defer 位于 renew 调用之外 ⇒ 关闭时刻必然晚于在途
+		// 续期调用的返回（不会有「命令还在半路」的观察窗）。
+		defer closeDrained(state)
+
+		// tick/lifetime 测试注入（nil = 真实 Ticker/Timer）。注入路径同样
+		// 在 goroutine 内部获取、defer 释放，生命周期语义与生产路径一致。
+		var tickC <-chan time.Time
+		if w.ticks != nil {
+			tickC = w.ticks
+		} else {
+			ticker := time.NewTicker(w.interval)
+			defer ticker.Stop()
+			tickC = ticker.C
+		}
 
 		// 计时器必须在 goroutine 内部创建并停止（#39）：defer 是函数级的，
 		// 放在创建 watchdog 的函数里会在其返回的瞬间就 Stop 掉计时器 ——
@@ -99,7 +131,9 @@ func (w *renewWatchdog) startAutoRenew() {
 		// `case <-lifetimeC` 是死代码 ⇒ maxLifetime 安全网从未生效。
 		var lifetimeTimer *time.Timer
 		var lifetimeC <-chan time.Time
-		if w.maxLifetime > 0 {
+		if w.lifetime != nil {
+			lifetimeC = w.lifetime
+		} else if w.maxLifetime > 0 {
 			lifetimeTimer = time.NewTimer(w.maxLifetime)
 			defer lifetimeTimer.Stop()
 			lifetimeC = lifetimeTimer.C
@@ -117,7 +151,7 @@ func (w *renewWatchdog) startAutoRenew() {
 				w.cleanupState()
 				w.onGaveUp(w.maxLifetime)
 				return
-			case <-ticker.C:
+			case <-tickC:
 				ok, err := w.renew(renewCtx)
 				if err != nil {
 					// 瞬时错误（网络抖动、failover）不放弃：下一个 tick 重试。
@@ -145,6 +179,15 @@ func (w *renewWatchdog) startAutoRenew() {
 func (w *renewWatchdog) cleanupState() {
 	if w.cleanup != nil {
 		w.cleanup()
+	}
+}
+
+// closeDrained 关闭退出确认通道（nil 安全，drainOnce 幂等）：由续期
+// goroutine 的 defer 调用，测试经 [lockState.drained] 等待「不再有在途续期
+// 命令」的确定性同步点。
+func closeDrained(st *lockState) {
+	if st.drained != nil {
+		st.drainOnce.Do(func() { close(st.drained) })
 	}
 }
 

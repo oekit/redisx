@@ -75,20 +75,17 @@ func TestLock_StartsOnlyOneAutoRenewGoroutine(t *testing.T) {
 	}
 
 	// 观察窗口：续期 goroutine 数量必须恒为 1 —— 一旦出现 2 即为重复启动。
-	observed := 0
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		n := countAutoRenewGoroutines()
-		if n > 1 {
+	// 确定性替代（原实现 500ms/20ms 定时采样）：先等恰好 1 个续期 goroutine
+	// 被调度起来，再用 runtime.Gosched 让出调度点连续采样（不睡墙钟）。
+	// 若 Lock 重复启动了第二个续期，它会在这些调度点上被计数到。
+	waitForCond(t, 3*time.Second, "expected exactly one auto-renew goroutine after Lock", func() bool {
+		return countAutoRenewGoroutines() == 1
+	})
+	for i := 0; i < 200; i++ {
+		if n := countAutoRenewGoroutines(); n > 1 {
 			t.Fatalf("Lock started %d auto-renew goroutines, want exactly 1 (duplicate start)", n)
 		}
-		if n == 1 {
-			observed++
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if observed == 0 {
-		t.Fatal("no auto-renew goroutine observed after Lock")
+		runtime.Gosched()
 	}
 
 	// Unlock 后不得残留续期 goroutine：孤儿 goroutine 的存在正是本 issue 的症状。
