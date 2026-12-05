@@ -42,10 +42,38 @@
 // 注意 Set 的 expiration=0 是**永久键**（不下发过期参数，见 Client.Set），
 // 需要过期请传正值——上面用正 TTL 就是这个原因。
 //
+// # Key 前缀矩阵（v0.18.0 审计汇总）
+//
+// 本仓各组件的「前缀」语义**不完全相同**（历史演进 + 不同层的关注点），
+// 混用时按下表核对，不要假设「都像根包一样自动补冒号」：
+//
+//	组件                  前缀参数            最终键形态                  空值语义
+//	根包 Client           WithPrefix          "prefix:key"                无前缀（key 原样）
+//	Pipeline              同根包               "prefix:key"                Raw() 显式绕过前缀
+//	BloomFilter           同根包               同根包                      同根包
+//	cache.RedisCache      cfg.Prefix          Prefix + key（**裸拼**）    key 原样（分隔符自带）
+//	distlock.Locker       WithPrefix          "prefix:key"                空串 → ":key"（保留冒号）
+//	distlock.Lockout      config.KeyPrefix    "{prefix+key}"（+ ":lock"/":seq"） 空 → 缺省 "lockout:"
+//	distlock.Semaphore    无（key 为完整键）   key 原样                    无命名空间
+//	ratelimit.PeriodLimit keyPrefix           "prefix:key"                空 → key 原样
+//	ratelimit.TokenLimiter keyPrefix          "{prefix}.tokens"           空 prefix 构造期 panic
+//
+// 两条实践纪律：
+//   - distlock.Lockout 的 KeyPrefix 必须自带分隔符（`"zeus:"` 而非 `"zeus"`，
+//     否则 "zeus"+"user:42" = "zeususer:42"）；Semaphore 的 key 是跨服务共享的
+//     完整 Redis 键，务必带业务命名空间（如 `"quota:git-sync"`）。
+//   - 同一业务键不要既走根包（自动前缀）又走 Client() 裸路径，键名会分裂。
+//
 // # 原生客户端
 //
 // 需要原生 redis.UniversalClient 时（如 distlock、cache、tracing 接入等包）：
 //
 //	locker := distlock.NewRedisLocker(client.Client(), distlock.WithPrefix("myservice"))
 //	_ = redisotel.InstrumentTracing(client.Client()) // github.com/oekit/tracing/redisotel
+//
+// ⚠️ [Client] 返回的是**裸客户端**，绕过根包的 [ConvertKey] 前缀转换——用
+// 它直接读写业务键时键名与 client.Set/Get 路径**不同形**（"key" vs
+// "prefix:key"），两套键互不可见。它只供需要自行管理键名的组件（distlock
+// 自带 WithPrefix、cache 自带 Prefix、tracing 装饰器）接入；业务代码请用
+// 根包方法。
 package redisx
