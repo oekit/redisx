@@ -287,3 +287,17 @@ func TestPeriodLimit_SubSecondPeriodClampedToOneSecond(t *testing.T) {
 		t.Fatalf("expected sub-second period clamped to 1s, got %d", got)
 	}
 }
+
+// TestNewPeriodLimit_NilOptionTolerated 选项切片中的 nil 元素不得 panic：
+// 条件拼装 opts（`append(opts, maybeNil)`）是常见形态，构造器过滤 nil 且
+// 后续选项照常生效（对抗审计 A4）。
+func TestNewPeriodLimit_NilOptionTolerated(t *testing.T) {
+	store, _ := newTestStore(t)
+	l := NewPeriodLimit(time.Minute, 2, store, "pfx", nil, WithPeriodAlign())
+	if !l.align {
+		t.Fatal("non-nil option after a nil entry must still apply")
+	}
+	if code, err := l.Take(context.Background(), "k"); err != nil || code != Allowed {
+		t.Fatalf("take after constructing with nil option = (%d, %v), want (Allowed, nil)", code, err)
+	}
+}

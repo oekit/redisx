@@ -62,7 +62,10 @@ func NewClient(opt *redis.UniversalOptions, opts ...RedisClientOptionFunc) (*Cli
 
 	o := &RedisClientOption{}
 	for _, fn := range opts {
-		fn(o)
+		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
+		if fn != nil {
+			fn(o)
+		}
 	}
 
 	// shallow-copy 后再填默认值（#116）：改写只落在副本上，调用方的
@@ -113,7 +116,10 @@ func NewClient(opt *redis.UniversalOptions, opts ...RedisClientOptionFunc) (*Cli
 func NewClientFromClient(c redis.UniversalClient, opts ...RedisClientOptionFunc) *Client {
 	o := &RedisClientOption{}
 	for _, fn := range opts {
-		fn(o)
+		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
+		if fn != nil {
+			fn(o)
+		}
 	}
 	return &Client{
 		prefix: o.Prefix,

@@ -184,7 +184,10 @@ func NewPeriodLimit(period time.Duration, quota int64, store redis.Scripter, key
 	l.buckets.build = l.bucketBuildFor
 	l.onRecover = l.buckets.clear
 	for _, opt := range opts {
-		opt(l)
+		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
+		if opt != nil {
+			opt(l)
+		}
 	}
 	return l
 }

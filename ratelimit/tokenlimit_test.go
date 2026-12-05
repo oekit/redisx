@@ -508,3 +508,16 @@ func TestTokenLimiter_Concurrent_AllowAndFallbackToggle(t *testing.T) {
 		t.Fatal("expected at least one allowed request")
 	}
 }
+
+// TestNewTokenLimiter_NilOptionTolerated 选项切片中的 nil 元素不得 panic，
+// 后续选项照常生效（对抗审计 A4）。
+func TestNewTokenLimiter_NilOptionTolerated(t *testing.T) {
+	store, _ := newTestStore(t)
+	l := NewTokenLimiter(10, 10, store, "nilopt", nil, WithTokenFallback())
+	if !l.fallbackEnabled {
+		t.Fatal("non-nil option after a nil entry must still apply")
+	}
+	if !l.Allow(context.Background()) {
+		t.Fatal("expected allow on healthy redis")
+	}
+}
