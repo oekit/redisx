@@ -31,7 +31,12 @@
 //     持有者崩溃后槽位 slotTTL 过期自愈；可选自动续期 watchdog
 //     （WithSemaphoreAutoRenew，#126，与 Lock 的续期家族同构：间隔缺省
 //     slotTTL/2、MaxAutoRenew 安全网、Release 即停）；Cluster 下 key 形态
-//     实算同 slot 校验（病态键返回 ErrKeyNotClusterSafe）
+//     实算同 slot 校验（病态键返回 ErrKeyNotClusterSafe）；可选命名空间
+//     前缀（WithSemaphorePrefix，v0.19.0：有效键 = prefix=="" ? key :
+//     prefix+":"+key，空串/未设置 = 不加前缀）
+//   - 可选重试间隔抖动（WithRetryJitter，v0.19.0）：Lock 的等待在
+//     interval×(1±ratio) 内均匀随机，打散同批实例的重试节奏；ratio=0
+//     （默认）行为不变，超范围在构造期 panic
 //   - BruteForceGuard 防爆破锁对组合口（#128）：分布式 Lockout + 进程内
 //     降级实现（concurrency/ratelimit.Lockout）+ Redis 故障时的双实现
 //     路由，阈值/窗口/锁定时长库内同源，Fail/Check/Reset 对外统一
@@ -119,6 +124,19 @@
 //	defer locker.Unlock(ctx, "deploy:"+env, ownerID)
 //	return runDeploy(env)
 //
+// 同批实例同时启动时，固定重试间隔会让它们始终同相争抢（周期性尖峰）；
+// WithRetryJitter 把每次等待打散到 interval×(1±ratio)：
+//
+//	locker := distlock.NewRedisLocker(redisClient.Client(),
+//	    distlock.WithRetryInterval(100*time.Millisecond),
+//	    distlock.WithRetryJitter(0.3), // 每次等待 70ms~130ms 均匀随机
+//	)
+//	ownerID, err := locker.Lock(ctx, "deploy:"+env, 5*time.Minute, 10*time.Minute)
+//
+// ratio 合法范围 [0,1)，0（默认）不抖动；超范围在构造期 panic。抖动只改变
+// 重试节奏，不改变 timeout 的严格上界：到点后不再投递新尝试，启用抖动时
+// 单次等待还会按剩余 timeout 截断。
+//
 // 场景四：任务互斥 + 长任务续期（TryLock 自动续期 / 手动 Renew）
 //
 // 非阻塞获取 + 持有期自动续期（WithAutoRenew 对 TryLock 与 Lock 对称生效）：
@@ -147,9 +165,10 @@
 // 自动回收。长任务（克隆+推送之类可跑几十分钟）开启自动续期 watchdog
 // （#126，与 Lock 的 WithAutoRenew 家族同构——不再需要下游手拼 watchdog）：
 //
-//	sem := distlock.NewSemaphore(redisClient.Client(), "quota:git-sync", 4, 30*time.Second,
+//	sem := distlock.NewSemaphore(redisClient.Client(), "git-sync", 4, 30*time.Second,
 //	    distlock.WithSemaphoreAutoRenew(),
 //	    distlock.WithSemaphoreMaxAutoRenew(-1), // 数小时长任务：取消 10×slotTTL 上限
+//	    distlock.WithSemaphorePrefix("quota"),  // 命名空间前缀：实际键 quota:git-sync
 //	)
 //	id := instanceID + ":" + taskID
 //	ok, err := sem.Acquire(ctx, id) // false = 配额已满
@@ -164,6 +183,13 @@
 //	    return ErrSlotLost // 槽已过期回收/配额被接管，重新 Acquire
 //	}
 //
+// WithSemaphorePrefix("quota") 给全部 Redis 键加命名空间：上面的信号量实际
+// 使用 ZSET "quota:git-sync" 与 owner 旁路 hash "{quota:git-sync}:owner"。
+// 有效键 = prefix=="" ? key : prefix+":"+key——空串/未设置 = 不加前缀（保持
+// v0.18 行为）；与 Locker 的 WithPrefix("") 会生成 ":key" 的历史怪癖不同，
+// 本选项把空串定义为「无命名空间」。前缀原样拼接（已带尾部冒号会得到双
+// 冒号），owner 键与 Cluster 同 slot 校验均基于加前缀后的有效键。
+//
 // Semaphore 的 key / identifier 契约（v0.18.0 硬化）：
 //
 //   - key 形态与 Cluster：主 ZSET 与 owner 旁路 hash 由同一多键 Lua 脚本
@@ -172,6 +198,9 @@
 //     "sem{}" 或含 '}' 无有效 tag（"a}b"）在分片客户端（Cluster/Ring）上
 //     会在发命令前返回 [ErrKeyNotClusterSafe]（单机/哨兵/主从不受影响）。
 //     推荐 "quota:{业务名}" 形态。
+//   - 命名空间前缀（v0.19.0，WithSemaphorePrefix）：全部 Redis 键统一加
+//     prefix+":"，有效键 = prefix=="" ? key : prefix+":"+key；空串/未设置
+//     = 不加前缀（与 Locker 的 WithPrefix("") 生成 ":key" 的历史怪癖不同）。
 //   - identifier 必须**全局唯一**（推荐「实例 ID:任务 ID」）：会话 token 按
 //     identifier 绑定，Release/Renew 只作用于本实例 Acquire 建立的会话；
 //     无本地会话时 Release 是幂等 no-op。不支持凭 identifier 跨进程代释放
@@ -208,6 +237,21 @@
 //	}
 //	_ = guard.Reset(ctx, "user:42") // 登录成功解封（幂等）
 //
+// # 增量选项（v0.19.0，additive：不传时行为与 v0.18 完全一致）
+//
+//   - WithSemaphorePrefix(prefix string) SemaphoreOption：给 Semaphore 的
+//     **全部** Redis 键加命名空间前缀。有效 key = prefix=="" ? key :
+//     prefix+":"+key；空串/未设置 = 不加前缀（v0.18 行为），与 Locker 的
+//     WithPrefix("") → ":key" 历史怪癖语义不同。owner 旁路键由有效键推导，
+//     Cluster 同 slot 校验与 ErrKeyNotClusterSafe 文案都使用有效键。
+//   - WithRetryJitter(ratio float64) RedisLockerOption：给 Lock 的重试间隔
+//     加均匀随机抖动。实际等待 = interval×(1 + ratio×(2u-1))，u∈[0,1)，
+//     即 interval×(1±ratio)；ratio 合法范围 [0,1)，0（默认）不抖动、行为
+//     与 v0.18 一致，超范围在构造期 panic。抖动只打散同批实例的重试节奏，
+//     不改变 timeout 的严格上界（启用抖动时单次等待按剩余 timeout 截断）。
+//
+// 对应示例见上文场景三（WithRetryJitter）与场景五（WithSemaphorePrefix）。
+//
 // # 错误处理
 //
 // 包名下有三个哨兵错误（etcdx#123 契约单源后为 pkg/distlock 同值变量的
@@ -230,7 +274,8 @@
 //
 //   - TTL（锁持有时间）：应大于业务执行时间，防止锁提前过期
 //   - Timeout（获取超时）：根据业务容忍度设置，建议为 TTL 的 2-3 倍
-//   - 重试间隔：默认 100ms，可通过 WithRetryInterval 调整
+//   - 重试间隔：默认 100ms，可通过 WithRetryInterval 调整；多实例同批重试
+//     可用 WithRetryJitter 加 ±ratio 抖动（默认关闭，不影响 timeout 上界）
 //
 // # 降级模式
 //
