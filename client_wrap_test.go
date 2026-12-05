@@ -133,3 +133,36 @@ func TestNewClient_NilOptionsReturnsError(t *testing.T) {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
 }
+
+// TestNewClient_NilOptionTolerated 选项切片中的 nil 元素（条件拼装 opts 时
+// 常见的 `append(opts, maybeNil)` 形态）不得 panic：构造器过滤 nil，其余
+// 选项照常生效（对抗审计 A4）。
+func TestNewClient_NilOptionTolerated(t *testing.T) {
+	c, err := NewClient(
+		&redis.UniversalOptions{Addrs: []string{"127.0.0.1:1"}}, // 只测构造，不拨号
+		WithPrefix("pfx"),
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewClient with nil option must not fail: %v", err)
+	}
+	defer func() { _ = c.Close(context.Background()) }()
+	if got := c.convertKey("k"); got != "pfx:k" {
+		t.Fatalf("non-nil options after a nil entry must still apply, key = %q", got)
+	}
+}
+
+// TestNewClientFromClient_NilOptionTolerated 同口径覆盖纯包装构造器（对抗
+// 审计 A4）：nil 选项跳过，后续选项照常生效。
+func TestNewClientFromClient_NilOptionTolerated(t *testing.T) {
+	inner := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{"127.0.0.1:1"}})
+	defer func() { _ = inner.Close() }()
+
+	c := NewClientFromClient(inner, nil, WithPrefix("pfx"))
+	if c.client != inner {
+		t.Fatal("nil option must not disturb wrapping of the underlying client")
+	}
+	if got := c.convertKey("k"); got != "pfx:k" {
+		t.Fatalf("non-nil options after a nil entry must still apply, key = %q", got)
+	}
+}

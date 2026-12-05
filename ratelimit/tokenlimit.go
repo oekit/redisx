@@ -110,7 +110,10 @@ func NewTokenLimiter(rate, burst int, store redis.Scripter, keyPrefix string, op
 		rescueLimiter: newRescueLimiter(rate, burst),
 	}
 	for _, opt := range opts {
-		opt(l)
+		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
+		if opt != nil {
+			opt(l)
+		}
 	}
 	return l
 }
@@ -124,6 +127,8 @@ func (l *TokenLimiter) Allow(ctx context.Context) bool {
 
 // AllowN 判定是否允许 n 个事件（n <= 0 视为 0，恒放行且不触碰 Redis）。
 // 返回 false 表示超速丢弃；Redis 故障时行为见 WithTokenFallback。
+// ctx 已取消/超时同样返回 false，且**不扣减本地兜底桶**——此处的 false
+// 只表示「本次请求被放弃」，不代表配额耗尽（与 Redis 路径的拒绝同形）。
 // 本方法不阻塞（单次脚本往返）。
 func (l *TokenLimiter) AllowN(ctx context.Context, n int) bool {
 	ctx = contextx.OrBackground(ctx)
@@ -134,8 +139,14 @@ func (l *TokenLimiter) AllowN(ctx context.Context, n int) bool {
 }
 
 // reserveN 单次判定：优先走 Redis 脚本；Redis 不可用且已开启兜底时走本地桶。
+// 快路径（redisAlive=false）先查 ctx：ctx 已取消返回 false 且不扣减本地桶。
 func (l *TokenLimiter) reserveN(ctx context.Context, n int) bool {
 	if !l.redisAlive.Load() {
+		// ctx 已取消/超时：与 Redis 路径同口径拒绝，且不消耗本地兜底桶
+		// （已取消的请求不应占用后续真实请求的配额；false 不代表配额耗尽）。
+		if ctx.Err() != nil {
+			return false
+		}
 		return l.rescueLimiter.AllowN(time.Now(), n)
 	}
 

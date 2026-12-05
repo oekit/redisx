@@ -85,6 +85,61 @@ func (h *releaseScriptGateHook) ProcessPipelineHook(next redis.ProcessPipelineHo
 	return next
 }
 
+// acquireScriptGateHook 按 acquire 脚本 SHA 命中，在**脚本执行之后**（Redis
+// 已写入本代 token）、返回调用方之前用 channel 卡住第一次 Acquire；同时
+// 记录并通知「第二次 acquire 脚本真正发起」——用于把「Redis 定序」与「进程
+// 调度序」构造为相反（P1-2 确定性交错）。acquire 脚本须预先 Load，保证
+// 全部命中走 EVALSHA（args[1] 即 SHA）。
+type acquireScriptGateHook struct {
+	sha     string
+	gate    chan struct{}
+	entered chan struct{} // 第一次脚本已执行、卡在 gate 上
+	second  chan struct{} // 第二次 acquire 脚本已发起（旧实现下会先完成）
+
+	mu       sync.Mutex
+	seen     int
+	secondOn sync.Once
+}
+
+func newAcquireScriptGateHook() *acquireScriptGateHook {
+	return &acquireScriptGateHook{
+		sha:     semaphoreAcquireScript.Hash(),
+		gate:    make(chan struct{}),
+		entered: make(chan struct{}),
+		second:  make(chan struct{}),
+	}
+}
+
+func (h *acquireScriptGateHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *acquireScriptGateHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() != "evalsha" {
+			return next(ctx, cmd)
+		}
+		args := cmd.Args()
+		if len(args) < 2 || args[1] != h.sha {
+			return next(ctx, cmd)
+		}
+		h.mu.Lock()
+		h.seen++
+		n := h.seen
+		h.mu.Unlock()
+		if n == 1 {
+			err := next(ctx, cmd) // Redis 先写入第一代 token
+			close(h.entered)
+			<-h.gate // 卡住第一代的 beginSession
+			return err
+		}
+		h.secondOn.Do(func() { close(h.second) })
+		return next(ctx, cmd)
+	}
+}
+
+func (h *acquireScriptGateHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
 // waitSignal 是 channel 同步点（超时只是防死锁护栏，不参与竞态判定）。
 func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
@@ -323,5 +378,106 @@ func TestSemaphore_Release_NoLocalSessionIsNoop(t *testing.T) {
 	}
 	if err := holder.Release(ctx, "a"); err != nil {
 		t.Fatalf("holder release: %v", err)
+	}
+}
+
+// TestSemaphore_Acquire_SameIdentifierConcurrentKeepsSessionInSync 回归 P1-2：
+// 同一 identifier 的两次并发 Acquire，让「Redis 定序」与「进程调度序」相反
+// ——第一次脚本已在 Redis 写入 t1 后卡住，第二次完整跑完（Redis 写入 t2、
+// 本地登记 t2），随后放行第一次（本地登记 t1）。
+//
+// 修复前：本地 token=t1、Redis owner=t2，t1 的 watchdog 首次续期即失败 →
+// 误触发 onSlotLost、endSession 清掉唯一 token，槽无人续期直到 slotTTL。
+// 修复后：条带锁把「脚本 + beginSession」串行化，第二次在第一次登记完成
+// 后才执行，最终本地 token 与 Redis HGET 一致，且 onSlotLost 不触发。
+func TestSemaphore_Acquire_SameIdentifierConcurrentKeepsSessionInSync(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = c.Close() })
+
+	lost := make(chan string, 4)
+	s := NewSemaphore(c, "sem:p12-concurrent", 1, time.Second,
+		WithSemaphoreAutoRenew(),
+		WithSemaphoreRenewInterval(10*time.Millisecond),
+		WithSemaphoreOnLockLost(func(id string) {
+			select {
+			case lost <- id:
+			default:
+			}
+		}),
+	)
+	ctx := context.Background()
+	ownerKey := semaphoreOwnerKey(s.key)
+
+	// 预载 acquire 脚本：后续全部走 EVALSHA，hook 才能按 SHA 稳定命中。
+	if err := semaphoreAcquireScript.Load(ctx, c).Err(); err != nil {
+		t.Fatalf("preload acquire script: %v", err)
+	}
+	hook := newAcquireScriptGateHook()
+	c.AddHook(hook)
+
+	type acquireResult struct {
+		ok  bool
+		err error
+	}
+	results := make(chan acquireResult, 2)
+	first := func() {
+		ok, err := s.Acquire(ctx, "a")
+		results <- acquireResult{ok: ok, err: err}
+	}
+	second := func() {
+		ok, err := s.Acquire(ctx, "a")
+		results <- acquireResult{ok: ok, err: err}
+	}
+
+	go first()
+	waitSignal(t, hook.entered, "first acquire script to reach the post-execution gate")
+	go second()
+	// 旧实现下第二次脚本会在 gate 放行前完成；新实现下它被条带锁挡在
+	// Acquire 入口。两者都等待固定窗口后放行，断言只依赖最终一致性。
+	select {
+	case <-hook.second:
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(hook.gate)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-results:
+			if r.err != nil || !r.ok {
+				t.Fatalf("concurrent Acquire #%d: ok=%v err=%v", i+1, r.ok, r.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("concurrent Acquire #%d did not return", i+1)
+		}
+	}
+
+	// 核心断言：本地会话 token 必须与 Redis owner 字段一致（同一代），
+	// 且槽仍是该 identifier 的。
+	token, ok := s.loadSessionToken("a")
+	if !ok || token == "" {
+		t.Fatal("concurrent Acquire must leave a local session token")
+	}
+	if got := mr.HGet(ownerKey, "a"); got != token {
+		t.Fatalf("local token diverged from Redis owner (P1-2): local=%q redis=%q", token, got)
+	}
+	if members, err := mr.ZMembers(s.key); err != nil || len(members) != 1 || members[0] != "a" {
+		t.Fatalf("slot must be held by identifier a, members=%v err=%v", members, err)
+	}
+
+	// 本地 watchdog 与 Redis 同代，续期必须成功：观察窗口覆盖多个 tick
+	// （10ms），onSlotLost 不得被误触发。
+	select {
+	case id := <-lost:
+		t.Fatalf("onSlotLost fired spuriously for a consistent session (P1-2): %q", id)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := mr.HGet(ownerKey, "a"); got != token {
+		t.Fatalf("Redis owner changed during watchdog window: got %q want %q", got, token)
+	}
+
+	// 收尾：释放并等待 watchdog 停止。
+	if err := s.Release(ctx, "a"); err != nil {
+		t.Fatalf("release: %v", err)
 	}
 }

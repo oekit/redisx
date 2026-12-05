@@ -173,7 +173,10 @@ func NewResilientLimiter(dist *PeriodLimit, local func(key string) LocalLimiter,
 	// bucketCache；local 为 nil 时 get 不会被走到，与下沉前一致）。
 	l.localCache.build = l.local
 	for _, opt := range opts {
-		opt(l)
+		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
+		if opt != nil {
+			opt(l)
+		}
 	}
 	return l
 }

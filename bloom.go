@@ -22,6 +22,17 @@ type BloomFilter struct {
 // 本次传入的参数不生效（Redis 的 BF.RESERVE 对已存在的 key 不覆盖）。
 // 需要按新参数重建，请先 DEL 该 key。
 //
+// 构造期参数校验（审计 E7）：capacity 必须 > 0、errorRate 必须在开区间
+// (0,1) 内、key 必须非空，否则返回 error 且不发起任何 Redis 命令（与
+// NewClient(nil) 的构造期 fail-fast 同口径）。参数非法时若放任下发，
+// BF.RESERVE 的报错文案取决于 RedisBloom 版本/代理，调用方很难把「参数
+// 写错」与「模块缺失/连接故障」区分开，错误点也会远离真正的配置缺陷。
+//
+// key 非空的额外理由：本包会把它拼成最终键（非空 Prefix 时为
+// "prefix:"+key）。空 key + 非空 Prefix 会落到所有调用方共享的 "prefix:"
+// 裸键上——不同业务看似各建各的过滤器，实际读写同一只，参数与容量互相
+// 污染且无法从调用侧察觉。key 为空属编程错误，构造期拒绝而不是静默共用。
+//
 // 「已存在」的判定**不做错误文本匹配**（#112）：任何含 "exists" 的错误消息
 // （连接/代理/集群客户端的错误文案恰好带该词）此前都会被误判成「已存在，复用」，
 // 后续 BF.ADD 打在不存在的过滤器上必然失败且错误点远离根因。RESERVE 报错后
@@ -31,11 +42,22 @@ type BloomFilter struct {
 //
 // 参数:
 //   - ctx: 上下文（支持超时/取消）
-//   - key: 布隆过滤器的 key 名
-//   - errorRate: 误判率（如 0.01 表示 1%）；key 已存在时不生效
-//   - capacity: 预计元素数量；key 已存在时不生效
+//   - key: 布隆过滤器的 key 名（必须非空）
+//   - errorRate: 误判率（如 0.01 表示 1%），必须在 (0,1) 内；key 已存在时不生效
+//   - capacity: 预计元素数量（必须 > 0）；key 已存在时不生效
 func (c *Client) NewBloomFilter(ctx context.Context, key string, errorRate float64, capacity int64) (*BloomFilter, error) {
 	ctx = contextx.OrBackground(ctx)
+	if key == "" {
+		return nil, errors.New("redisx: bloom filter key must not be empty (empty key with a non-empty prefix collapses every caller onto the shared \"prefix:\" key)")
+	}
+	if capacity <= 0 {
+		return nil, errors.Newf("redisx: bloom filter capacity must be positive (got %d)", capacity)
+	}
+	// 取反写法同时拒绝 NaN（NaN 与任何值比较均为 false）与 Inf。
+	if !(errorRate > 0 && errorRate < 1) {
+		return nil, errors.Newf("redisx: bloom filter errorRate must be in (0,1) (got %v)", errorRate)
+	}
+
 	bf := &BloomFilter{
 		client: c,
 		key:    key,

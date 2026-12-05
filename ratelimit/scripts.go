@@ -42,7 +42,7 @@ end`
 // TTL 下限 1s（#91，重报 #99）：rate > 2*burst（如 1000/s、burst=1）时
 // floor(capacity/rate*2) == 0，而 `SETEX key 0` 在 Redis 语义是报错
 // "invalid expire time" ⇒ 脚本每次必失败（开 fallback 则永久降级本地桶，
-// 不开则所有请求被拒）。与 distlock ttlMillis 的 1ms 下限（#54）同族护栏，
+// 不开则所有请求被拒）。与 internal/ttl 的 1ms 下限（#54，distlock/cache 同源）同族护栏，
 // 这里按脚本自己的单位（秒）取下限 1。
 const tokenLimitLua = `-- to be compatible with aliyun redis, we cannot use ` + "`local key = KEYS[1]`" + ` to reuse the key
 -- KEYS[1] as tokens_key

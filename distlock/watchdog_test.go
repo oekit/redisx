@@ -316,3 +316,131 @@ func TestRenewWatchdog_CleanupKeepsReplacedState(t *testing.T) {
 		t.Fatal("repeated cleanup must keep the newer holder's state")
 	}
 }
+
+// --- P2-9：状态清理的 Load→CompareAndDelete 回填竞态 ---
+//
+// 修复前 stopRenewState/stopAutoRenew 用 LoadAndDelete 无条件取出当前值，
+// ownerID 不匹配再 LoadOrStore 回填。窗口内若新状态被它自己的
+// CompareAndDelete 清掉（watchdog 丢锁/放弃续期退出），旧状态会被永久回填
+// ——sync.Map 残留一个已死状态的条目。修复后先 Load 校验归属、再
+// CompareAndDelete，没有「取出再回填」路径。
+
+// TestStopStateIfOwner_ReplacedThenRemovedLeavesNoResidue 确定性构造
+// 「Load 之后、CompareAndDelete 之前」新状态换入、随后被自身清理删掉的交错：
+// 旧会话的清理必须既不删/不停新状态，也不把旧状态回填进 map。
+func TestStopStateIfOwner_ReplacedThenRemovedLeavesNoResidue(t *testing.T) {
+	var m sync.Map
+	oldState := &lockState{ownerID: "old-owner", stopChan: make(chan struct{})}
+	m.Store("k", oldState)
+
+	// 旧会话清理的第一步：Load + owner 校验（此时仍是旧状态）。
+	loaded := loadOwnedState(&m, "k", "old-owner")
+	if loaded != oldState {
+		t.Fatalf("loadOwnedState = %v, want old state", loaded)
+	}
+
+	// --- gate：Load 之后、CompareAndDelete 之前 ---
+	// 新会话换入自己的状态，随后该状态被新会话自己的 watchdog 清理删除
+	// （丢锁/放弃续期退出）。旧实现下一步的 LoadOrStore 回填会在此后把
+	// oldState 永久留在 map 里。
+	newState := &lockState{ownerID: "new-owner", stopChan: make(chan struct{})}
+	m.Store("k", newState)
+	if !m.CompareAndDelete("k", newState) {
+		t.Fatal("premise broken: new state must be removable by its own cleanup")
+	}
+
+	// 旧会话完成清理：CompareAndDelete 必须 miss（旧状态已不在 map 中），
+	// 不得 stop 新状态，也不得写回任何旧条目。
+	if deleteAndStopState(&m, "k", loaded) {
+		t.Fatal("stale cleanup must not report success after its state was replaced")
+	}
+	if _, ok := m.Load("k"); ok {
+		t.Fatalf("stale cleanup must not refill the removed state, map=%v", &m)
+	}
+	select {
+	case <-oldState.stopChan:
+		t.Fatal("stale cleanup must not stop the old state after it was superseded")
+	default:
+	}
+	select {
+	case <-newState.stopChan:
+		t.Fatal("stale cleanup must not stop the newer state")
+	default:
+	}
+
+	// 完整 helper 同样不得产生残留（owner 已不再持有 → no-op）。
+	if stopStateIfOwner(&m, "k", "old-owner") {
+		t.Fatal("stopStateIfOwner must be a no-op for a superseded owner")
+	}
+	if _, ok := m.Load("k"); ok {
+		t.Fatalf("stopStateIfOwner must leave no residue, map=%v", &m)
+	}
+}
+
+// TestStopStateIfOwner_StopsOnlyCurrentOwner 归属命中的正常路径：删条目、
+// 停 watchdog；owner 不匹配则一律原样保留。
+func TestStopStateIfOwner_StopsOnlyCurrentOwner(t *testing.T) {
+	var m sync.Map
+	cur := &lockState{ownerID: "owner-b", stopChan: make(chan struct{})}
+	m.Store("k", cur)
+
+	if stopStateIfOwner(&m, "k", "owner-a") {
+		t.Fatal("mismatched owner must not stop/delete the current state")
+	}
+	if got, ok := m.Load("k"); !ok || got.(*lockState) != cur {
+		t.Fatal("mismatched owner must leave the current state untouched")
+	}
+	select {
+	case <-cur.stopChan:
+		t.Fatal("mismatched owner must not stop the current watchdog")
+	default:
+	}
+
+	if !stopStateIfOwner(&m, "k", "owner-b") {
+		t.Fatal("matching owner must stop and delete its own state")
+	}
+	if _, ok := m.Load("k"); ok {
+		t.Fatal("matching owner cleanup must remove the state entry")
+	}
+	select {
+	case <-cur.stopChan:
+	default:
+		t.Fatal("matching owner cleanup must stop the watchdog")
+	}
+}
+
+// TestSemaphore_StopAutoRenew_KeepsNewSessionState 钉住 Semaphore 走同一份
+// P2-9 实现：旧会话 token 的 stopAutoRenew 不得停/删新会话状态。
+func TestSemaphore_StopAutoRenew_KeepsNewSessionState(t *testing.T) {
+	s := NewSemaphore(nil, "sem:stop-state", 1, time.Minute)
+
+	oldState := &lockState{ownerID: "old-token", stopChan: make(chan struct{})}
+	newState := &lockState{ownerID: "new-token", stopChan: make(chan struct{})}
+	s.sessions.Store("a", newState)
+
+	s.stopAutoRenew("a", "old-token")
+	if got, ok := s.sessions.Load("a"); !ok || got.(*lockState) != newState {
+		t.Fatal("stale token must not remove the new session's watchdog state")
+	}
+	select {
+	case <-newState.stopChan:
+		t.Fatal("stale token must not stop the new session's watchdog")
+	default:
+	}
+
+	// 本代 token 才能停掉自己的状态。
+	s.stopAutoRenew("a", "new-token")
+	if _, ok := s.sessions.Load("a"); ok {
+		t.Fatal("own token must remove the session state entry")
+	}
+	select {
+	case <-newState.stopChan:
+	default:
+		t.Fatal("own token must stop the session watchdog")
+	}
+	select {
+	case <-oldState.stopChan:
+		t.Fatal("unrelated old state must not be stopped")
+	default:
+	}
+}

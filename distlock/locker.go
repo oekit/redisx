@@ -13,6 +13,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/oekit/pkg/contextx"
+
+	"github.com/oekit/redisx/internal/ttl"
 )
 
 // log 是包级缺省 logger（懒解析全局 Default）。#120 后 RedisLocker 与
@@ -294,7 +296,10 @@ func (l *RedisLocker) TryLock(ctx context.Context, key string, ttl time.Duration
 //   - [ErrLockNotHeld]：锁不存在或已易主，本次 Unlock 没有删除任何锁——
 //     TTL 过期易主后陈旧持有者的解锁不再「假成功」（脚本返回 0 被丢弃、
 //     err==nil 的旧口径与 Renew 的「锁已丢失」显式契约自相矛盾，也让调用方
-//     在不知情下继续假装持有）；errors.Is 判定；
+//     在不知情下继续假装持有）；errors.Is 判定。
+//     **重试 Unlock 返回 ErrLockNotHeld 可能表示上一次已成功释放**（上一次
+//     结果未决时的重试是常见模式：锁已被本人删除，本次自然无锁可删，属
+//     幂等成功语义，而非新的故障）；
 //   - 其它 error：Redis 通信故障（可重试，与 Renew 的 error 语义对齐）。
 //
 // 续期 watchdog 的时序（#115 第二半）：删锁（网络）先行、watchdog 后停——
@@ -303,9 +308,10 @@ func (l *RedisLocker) TryLock(ctx context.Context, key string, ttl time.Duration
 // 误以为还在持有。现在仅当删锁结果明确（成功或非本人）才清理状态；
 // 通信故障时 watchdog 继续续期，锁不静默丢失。
 //
-// 状态清理仍用"LoadAndDelete 再比对 ownerID"消除竞态：ownerID 不匹配时
-// 原样回填（LoadOrStore 保证不覆盖窗口期新存入的第三个状态），绝不误杀
-// 新持有者的续期。
+// 状态清理按「Load → ownerID 校验 → CompareAndDelete」消除竞态（P2-9）：
+// ownerID 不匹配时原样保留当前状态，绝不误杀新持有者的续期；CompareAndDelete
+// 只删仍是同一状态对象的条目，窗口期换入的第三个状态不会被覆盖，也没有
+// LoadAndDelete+回填 造成的旧状态残留。
 func (l *RedisLocker) Unlock(ctx context.Context, key string, ownerID string) error {
 	ctx = contextx.OrBackground(ctx)
 	// graceful 降级模式没有真锁可删：只做状态机对称清理（watchdog 注册了
@@ -367,18 +373,15 @@ func (l *RedisLocker) Unlock(ctx context.Context, key string, ownerID string) er
 }
 
 // stopRenewState 清理 key 对应的续期状态：只停/只删属于 ownerID 的状态；
-// 属于他人（锁易主后新持有者）的状态原样回填，绝不误杀。LoadOrStore 回填
-// 保证不覆盖窗口期新存入的第三个状态。stop 收尾（once.Do cancel+close）单源
-// 在 [stopRenewState]（#159，watchdog 状态机包内单源）。
+// 属于他人（锁易主后新持有者）的状态原样保留，绝不误杀。
+//
+// 实现（P2-9）：Load 后先校验 state.ownerID，再 CompareAndDelete（只有仍是
+// 同一状态对象才删）并 stopState——单源 [stopStateIfOwner]。此前
+// LoadAndDelete→不匹配→LoadOrStore 回填的窗口里，若新状态被它自己的
+// CompareAndDelete 清掉，旧状态会被永久回填（sync.Map 残留）；现在没有
+// 「无条件取出」也没有回填路径。
 func (l *RedisLocker) stopRenewState(key string, ownerID string) {
-	if v, ok := l.locks.LoadAndDelete(key); ok {
-		cur := v.(*lockState)
-		if cur.ownerID == ownerID {
-			stopState(cur)
-		} else {
-			l.locks.LoadOrStore(key, cur)
-		}
-	}
+	stopStateIfOwner(&l.locks, key, ownerID)
 }
 
 // Renew 手动续期：原子 check-and-renew（Lua CAS，GET==ownerID → PEXPIRE），
@@ -389,7 +392,7 @@ func (l *RedisLocker) stopRenewState(key string, ownerID string) {
 // 与 WithAutoRenew 的 watchdog 解耦：调用方自管续期节奏，不受
 // WithMaxAutoRenew 安全网约束。方法在具体类型 *RedisLocker 上、
 // 不进 Locker 接口（etcdx 等其他后端实现保持接口同形可互换）。
-func (l *RedisLocker) Renew(ctx context.Context, key, ownerID string, ttl time.Duration) (bool, error) {
+func (l *RedisLocker) Renew(ctx context.Context, key, ownerID string, ttlDur time.Duration) (bool, error) {
 	ctx = contextx.OrBackground(ctx)
 	if l.client == nil && l.gracefulDegradation {
 		return true, nil
@@ -397,32 +400,14 @@ func (l *RedisLocker) Renew(ctx context.Context, key, ownerID string, ttl time.D
 	if l.client == nil {
 		return false, pkgerrors.New("distlock: redis client is nil (construct with a client or enable WithGracefulDegradation)")
 	}
-	if ttl <= 0 {
-		return false, pkgerrors.Newf("distlock: ttl must be positive, got %v", ttl)
+	if ttlDur <= 0 {
+		return false, pkgerrors.Newf("distlock: ttl must be positive, got %v", ttlDur)
 	}
-	result, err := renewScript.Run(ctx, l.client, []string{l.lockKey(key)}, ownerID, ttlMillis(ttl)).Int()
+	result, err := renewScript.Run(ctx, l.client, []string{l.lockKey(key)}, ownerID, ttl.Millis(ttlDur)).Int()
 	if err != nil {
 		return false, pkgerrors.Wrapf(err, "redis renew failed")
 	}
 	return result == 1, nil
-}
-
-// ttlMillis 把 TTL 量化成 Redis PEXPIRE 用的毫秒值，**下限 1ms**。
-//
-// 为什么要有下限（#54）：`PEXPIRE key 0` 在 Redis 语义里等于**立即删除该键**
-// ⇒ 亚毫秒 TTL（`ttl.Milliseconds() == 0`）会让续期把锁**删掉**，而调用方
-// 拿到的是「续期成功」⇒ 随后在「自己并不持有锁」的状态下写临界区 ⇒
-// 另一实例可同时 SetNX 成功 ⇒ 静默脑裂。
-//
-// 量化下限与**写路径**一致：go-redis 的 formatMs 把亚毫秒的
-// `SET NX PX` 抬到 1ms ⇒ 同一次加锁/续期的 TTL 语义一致
-// （不会出现「写 1ms、续期 0ms」这种自相矛盾）。
-func ttlMillis(ttl time.Duration) int64 {
-	ms := ttl.Milliseconds()
-	if ms < 1 {
-		return 1
-	}
-	return ms
 }
 
 // Lock 带超时重试地获取分布式锁（阻塞直到成功或超时）。
@@ -503,7 +488,7 @@ func (l *RedisLocker) Lock(ctx context.Context, key string, ttl time.Duration, t
 // 续期受最大生命周期约束（WithMaxAutoRenew，默认 10×ttl）：到期后
 // goroutine 退出并记 Warn，锁在 TTL 后自然过期 —— 防止忘记 Unlock
 // 导致永久持锁与 goroutine 泄漏（TTL 安全网重新生效）。
-func (l *RedisLocker) startAutoRenew(_ context.Context, key string, ownerID string, ttl time.Duration) {
+func (l *RedisLocker) startAutoRenew(_ context.Context, key string, ownerID string, ttlDur time.Duration) {
 	w := newRenewWatchdog(&l.locks, key, ownerID)
 
 	// graceful 降级模式没有真锁，也无从续期；只注册状态保持
@@ -512,11 +497,11 @@ func (l *RedisLocker) startAutoRenew(_ context.Context, key string, ownerID stri
 		return
 	}
 
-	w.interval = renewIntervalFrom(l.renewInterval, ttl)
+	w.interval = renewIntervalFrom(l.renewInterval, ttlDur)
 	// 三态口径单源:pkg/distlock.MaxLifetime(0→10×ttl、负→0 不限、正→显式)。
-	w.maxLifetime = pkgdistlock.MaxLifetime(l.maxAutoRenew, ttl)
+	w.maxLifetime = pkgdistlock.MaxLifetime(l.maxAutoRenew, ttlDur)
 	w.renew = func(ctx context.Context) (bool, error) {
-		result, err := renewScript.Run(ctx, l.client, []string{l.lockKey(key)}, ownerID, ttlMillis(ttl)).Int()
+		result, err := renewScript.Run(ctx, l.client, []string{l.lockKey(key)}, ownerID, ttl.Millis(ttlDur)).Int()
 		if err != nil {
 			return false, err
 		}

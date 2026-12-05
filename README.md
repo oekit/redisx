@@ -23,6 +23,21 @@ go get github.com/oekit/redisx@v0.17.0
 GETDEL 等 6.2+ 命令；v0.16.x 及更早的 `<6.2` Lua 回退（`GetDelCompat`）
 已删除——老版本 Redis 请升级服务端，或停留在 v0.16.x。
 
+**v0.18.0 硬化要点（Cluster 用户必读）**：
+
+- `cache` 的世代守卫（回填防穿越）对「条目键与世代键无法同 slot」的病态键
+  （空 tag `{}`、含 `}` 无有效 tag、空 key）在 Cluster/Ring 下**自动降级为
+  无守卫单键路径**（不再 CROSSSLOT 报错，首次降级 Warn 一次）——需要守卫
+  请使用带非空 `{tag}` 或不含 `}` 的键；单机/哨兵不受影响。
+- `distlock.Semaphore` 对同类键形态在 Cluster/Ring 下**前置返回
+  `ErrKeyNotClusterSafe`**（信号量必须原子访问 ZSET+owner 两键，无法降级）。
+- 缓存快照由 MGET 改为同 slot 双键 Lua——哈希/列表类型冲突键恢复
+  WRONGTYPE 报错，不再被静默当 miss 覆盖；`DelBatch` 部分成功返回聚合错误。
+- 世代键 token 改十进制随机数并把 genTTL 调为 1h：滚动升级窗口内旧写者的
+  `INCR` 仍可成功（触发守卫保守放弃而非盲区）；**仍建议整批升级**（带
+  hash-tag Prefix 的旧键名分叉无法自动兼容）。
+- 限流降级快路径先查 ctx：已取消请求不再消耗本地兜底桶。
+
 ## 组成
 
 | 包 | 做什么 |

@@ -387,3 +387,18 @@ func TestNewResilientLimiter_RejectsRescuedDist(t *testing.T) {
 		t.Fatalf("rescue-off dist decision = %+v, want allowed via redis", d)
 	}
 }
+
+// TestNewResilientLimiter_NilOptionTolerated 选项切片中的 nil 元素不得
+// panic，后续选项照常生效（对抗审计 A4）。
+func TestNewResilientLimiter_NilOptionTolerated(t *testing.T) {
+	store, _ := newTestStore(t)
+	dist := NewPeriodLimit(time.Minute, 10, store, "nilopt")
+	l := NewResilientLimiter(dist, nil, nil, WithFailMode(FailModeClosed))
+	if l.failMode != FailModeClosed {
+		t.Fatal("non-nil option after a nil entry must still apply")
+	}
+	d, err := l.Allow(context.Background(), "k")
+	if err != nil || !d.Allowed || d.Source != SourceRedis {
+		t.Fatalf("allow = (%+v, %v), want allowed via redis", d, err)
+	}
+}

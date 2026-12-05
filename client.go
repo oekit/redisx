@@ -62,7 +62,10 @@ func NewClient(opt *redis.UniversalOptions, opts ...RedisClientOptionFunc) (*Cli
 
 	o := &RedisClientOption{}
 	for _, fn := range opts {
-		fn(o)
+		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
+		if fn != nil {
+			fn(o)
+		}
 	}
 
 	// shallow-copy 后再填默认值（#116）：改写只落在副本上，调用方的
@@ -113,7 +116,10 @@ func NewClient(opt *redis.UniversalOptions, opts ...RedisClientOptionFunc) (*Cli
 func NewClientFromClient(c redis.UniversalClient, opts ...RedisClientOptionFunc) *Client {
 	o := &RedisClientOption{}
 	for _, fn := range opts {
-		fn(o)
+		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
+		if fn != nil {
+			fn(o)
+		}
 	}
 	return &Client{
 		prefix: o.Prefix,
@@ -155,6 +161,12 @@ func (c *Client) Ping(ctx context.Context) *redis.StatusCmd {
 }
 
 // Client 返回底层 redis.UniversalClient（用于 distlock 等需要原生客户端的场景）。
+//
+// ⚠️ 返回的是**裸客户端**，绕过本包的 ConvertKey 前缀转换：键名完全由调用方
+// 自管。它面向 distlock/tracing 等「自带键名规则」的组件；若直接用它读写业务
+// 键，键名会与 client.Set/Get 等前缀方法路径分裂（"key" vs "prefix:key"），
+// 两套键互不可见（#79 同族）。业务键请走 Client 的前缀方法或 Pipeline 的
+// 转换路径，不要混用裸客户端。
 func (c *Client) Client() redis.UniversalClient {
 	return c.client
 }
