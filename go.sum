@@ -12,8 +12,8 @@ github.com/oekit/concurrency v0.43.2 h1:I5ESULRY/hF2DjCouf05UZJl/kluZMg+27kuweDK
 github.com/oekit/concurrency v0.43.2/go.mod h1:ydQfWRJd8rKSF62/uhM0lj2XktU53oXnNCEpwtfF/Ww=
 github.com/oekit/logx v0.15.0 h1:JHlx2nsGFKoot5Lf54SEMnQ3jKbVBNSY6aGJwu99n64=
 github.com/oekit/logx v0.15.0/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
-github.com/oekit/pkg v0.70.1 h1:zJknfQJ2ZnDK9IZahCBQh6PxLRn0FRH8gCWUmV0Vzc8=
-github.com/oekit/pkg v0.70.1/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
+github.com/oekit/pkg v0.71.0 h1:XvfN7pd2bb0T3De7DSkPbIm3RF6MirxE6sIaKuk15hk=
+github.com/oekit/pkg v0.71.0/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 github.com/redis/go-redis/v9 v9.24.1 h1:WZ9a1QO2mkLFLYyQ1IPFvS4xBuCuZy9eXtIxppdj/Z0=
 github.com/redis/go-redis/v9 v9.24.1/go.mod h1:ted97kpLnB4S2KJkTkw+7GzRjgkFnU909IIrksu+ut4=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
