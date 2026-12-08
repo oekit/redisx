@@ -285,4 +285,5 @@
 //   - Unlock 返回 nil
 //
 // 适用于开发环境或单实例部署场景，不建议在生产集群中使用。
+// 生命周期: Stable
 package distlock

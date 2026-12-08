@@ -72,4 +72,5 @@
 // gen:{<tag>}:<fullKey>），此类部署必须整批升级，不要长时间混跑。genTTL
 // 为 1h（判据见 generation.go：裸 Source 应 <1h，装饰器路径被 pkg
 // singleflight 30s 封住）。实现细节与升级说明见 generation.go。
+// 生命周期: Stable
 package cache

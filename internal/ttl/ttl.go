@@ -8,6 +8,7 @@
 //
 // v0.18.0：cache 与 distlock 两个包此前各有一份逐字相同的 ttlMillis
 // （注释还互相「对齐」），收编为本包单源。
+// 生命周期: Experimental
 package ttl
 
 import "time"

@@ -5,6 +5,7 @@
 // internal 单源后，口径由编译期绑定——两个包的降级判定永远同调同一实现。
 // 2026-11-30 再进一步：实现体委托 pkg/contextx.IsCancellation（pkg#628
 // 全矩阵四份同型判定的单源），本包保留仓内统一出口与语义注释。
+// 生命周期: Experimental
 package ctxerr
 
 import (

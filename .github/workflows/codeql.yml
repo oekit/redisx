@@ -1,0 +1,19 @@
+name: CodeQL
+
+# 仅定时（每周一）与手动触发，绝不挂 PR / push 门禁（oekit/oekit#388）。
+on:
+  schedule:
+    - cron: '25 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+jobs:
+  codeql:
+    name: CodeQL Go
+    uses: oekit/.github/.github/workflows/codeql-go.yml@main
+    with:
+      go-version: '1.26'
