@@ -38,6 +38,30 @@ GETDEL 等 6.2+ 命令；v0.16.x 及更早的 `<6.2` Lua 回退（`GetDelCompat`
   hash-tag Prefix 的旧键名分叉无法自动兼容）。
 - 限流降级快路径先查 ctx：已取消请求不再消耗本地兜底桶。
 
+**v0.19.0 要点（distlock additive，默认行为不变）**：
+
+- `distlock.Semaphore` 新增 `WithSemaphorePrefix(prefix)`：信号量键命名空间
+  前缀（有效键 `prefix:key`，空串/未设置 = 不加前缀、保持 v0.18 键形态；
+  owner 旁路键同源推导；带 hash-tag 的前缀可改善 Cluster 下的键同 slot
+  安全性，`ErrKeyNotClusterSafe` 文案携带有效键）。
+- `distlock` `Lock` 新增 `WithRetryJitter(ratio)`：重试间隔 ±ratio 均匀抖动
+  （ratio=0 默认无抖动且保持严格上界行为；ratio>0 时单次等待按剩余
+  timeout 截断；非法 ratio 构造期 panic）。
+
+**v0.20.0 要点（Cluster/Ring 用户必读）**：
+
+- `cache.RedisCache.MGet` 按 **500 键分批上限**切片执行；`*redis.Ring` 下
+  自动**降级为逐键 GET + 每实例一次性 Warn**——go-redis 对单条 MGET 一律按
+  **首键**的 ring 一致性哈希路由，其余分片键会被静默当 miss 返回（首键路由
+  静默半结果，#341）；需要批量读性能的分片部署请迁移 ClusterClient
+  （go-redis v9.24+ 原生按 slot 分片）。单机/哨兵/主从不受影响。
+- `Pipeline.Del` / `Pipeline.Exists` 在分片客户端（Cluster/Ring）下**排队期
+  实算校验**（CRC16 slot / Ring 分片解析）：跨 slot/分片的多键立即返回哨兵
+  `ErrCrossSlotKeys`（`errors.Is` 可判定，命令**不入管道**、Len 不含）——
+  不再留到 Exec 才报 CROSSSLOT、或被 Ring 首键路由静默缺效（#342）。
+  修复方向：让多键共享非空 hash-tag、分多次单键排队，或改用
+  `cache.RedisCache.DelBatch`。
+
 ## 组成
 
 | 包 | 做什么 |
