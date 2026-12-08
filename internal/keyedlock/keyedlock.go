@@ -11,6 +11,7 @@
 // 是极低概率的条带碰撞（不同 key 共享一把锁只影响并发度，不影响正确性）。
 // 跨进程同 identifier 并发 Acquire 无法用进程内锁解决——identifier 契约
 // 要求全局唯一（文档已写明），跨进程代释放/接管不在支持范围。
+// 生命周期: Experimental
 package keyedlock
 
 import (

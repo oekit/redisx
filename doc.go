@@ -76,4 +76,5 @@
 // "prefix:key"），两套键互不可见。它只供需要自行管理键名的组件（distlock
 // 自带 WithPrefix、cache 自带 Prefix、tracing 装饰器）接入；业务代码请用
 // 根包方法。
+// 生命周期: Stable
 package redisx

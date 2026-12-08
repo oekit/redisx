@@ -1,0 +1,72 @@
+# redisx API 生命周期清单
+#
+# 口径单源见 oekit/matrix-tools/docs/api-lifecycle-guide.md
+# （三档分级、breaking 定义、since 复算公式、嵌套模块边界与 symbols remove 纪律）。
+#
+# 双面设计（与 middleware / pkg / logx 等仓的 api-lifecycle.yaml 同源、独立成册）：
+# 本文件既是「声明面」（每个生产包的稳定性分级 + 定级理由，供消费方与 AI 对齐），
+# 也是「可执行面」（由 matrix-tools 的门禁脚本逐条校验，违反即红）。
+#
+#   1. 清单里登记的每个包，其**包注释标记**必须与本清单的 level 一致——
+#      「文档里写了但代码里没改」的漂移在门禁处变红；
+#   2. 清单必须覆盖**全部生产包**（新增包不登记 = 门禁报「未登记」）；
+#   3. Deprecated 条目必须给 replacement（完整符号路径）且该符号必须真实存在。
+#
+# 为什么清单住本仓、门禁住 matrix-tools：判定逻辑放治理仓，本仓只留声明面
+# （清单 + 包注释标记 + docs/api-compat.md），消费方依赖图不受影响。
+#
+# since 口径（口径书第二节单一公式）：since = 当前级别承诺的起点 =
+# 该包最后一次已公告 breaking 之后的下一个已发布版本；若该包自落地以来从未
+# 有过 breaking，则取该包首次落地的已发布版本。本仓无嵌套模块（仅根 go.mod），
+# 版本线为顶层 vX.Y.Z。定级两把尺：实测下游生产消费方计数 + 历史 breaking
+# 与判据成熟度，两个事实均写入 reason（消费方为零的包默认 Experimental）。
+#
+# 「实测消费方」口径（可复算）：oekit 工作区（/Users/zhangyi/XiaomiMiMoProjects/oekit）
+# 除 redisx 自身外的全部 git 仓，逐仓扫 HEAD 源码里 "github.com/oekit/redisx"
+# 及其子包的 Go import；伞仓 oekit 的 matrix.go 只有 BOM 元数据字符串，
+# 不是 import，不计入。计数单位是「消费方仓数」+「import 文件数」。
+
+version: 1
+
+packages:
+  # ── Stable（3 个）：有真实下游 + v0.18.0 深度审计收口后判据面已定型 ──
+  - pkg: .
+    level: Stable
+    since: v0.18.0
+    reason: Redis 客户端封装根包（NewClient 家族与命令面、Pipeline/TxPipeline 前缀管道与 Cluster slot 镜像、BloomFilter/Counter/SortedSet/HashListSet/StringOps 等装配与导出面，包名 redisx）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：redisx/shell.go、twolevel/bus.go；伞仓 oekit 的 matrix.go 仅 BOM 元数据字符串，不计 import）。破坏史：v0.11.0 BREAKING Pipeline()/TxPipeline() 返回类型、v0.14.0 BREAKING Client.Close 改 Close(ctx) error + 幂等（#148）、v0.16.0 BREAKING 删 Batch/NewBatch 旧类型（#161 终局）、v0.17.0 BREAKING GetDelCompat 全链删除（根包命令面自此假定 Redis >= 6.2）为最后已公告 breaking；v0.18.0 根包面（构造器统一容忍 nil 选项、NewBloomFilter 构造期校验）属对齐本仓既有 fail-fast 契约的收敛修复，v0.19.0/v0.20.0 additive（ErrCrossSlotKeys 新哨兵 + Del/Exists 排队期校验，成功路径不变）。故稳定承诺自 v0.18.0（最后 breaking v0.17.0 的下一发布版）起算。
+  - pkg: cache
+    level: Stable
+    since: v0.19.0
+    reason: Redis 缓存组件（GetOrLoad/世代守卫/null marker/降级快照、与 pkg SingleFlightCache 的并发组合契约）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：rediscache/shell.go、rediscache/generic.go；twolevel 二级缓存测试面另计）。破坏史：v0.16.11 回填代数守卫（#357）与 v0.17.0 深度审计修复波（P1-1 TOCTOU 快照、P1-2 跨 slot 每键 Lua、P2-1/P2-2 世代 token 化——gen 键旧形态随原 TTL 自然过期并带升级说明）均属收敛修复；v0.18.0 BREAKING（Cluster/Ring 分片下不可镜像形态自动降级无守卫单键路径 + 首次 Warn）为最后已公告 breaking，单机/哨兵/主从行为不变；v0.19.0 additive、v0.20.0 MGet 分批属收敛修复。故稳定承诺自 v0.19.0（最后 breaking v0.18.0 的下一发布版）起算。
+  - pkg: distlock
+    level: Stable
+    since: v0.19.0
+    reason: 分布式锁组件（Locker/Semaphore/BruteForceGuard/Lockout/WithLock，pkg/distlock 契约单源消费方）。按本清单口径实测消费方 1 个仓 1 个生产 import 文件（oekit/data：distlock/shell.go）。破坏史：v0.15.0 refactor(distlock)! 契约单源（Locker 改 pkg 类型别名、哨兵改包级别名，无签名级破坏，告警路由改 pkg 侧）、v0.17.0 BREAKING Semaphore 会话纪元（Release/Renew 只作用于本实例 Acquire 的会话，跨实例代释放退役）、v0.18.0 BREAKING（Cluster 不可镜像形态前置 ErrKeyNotClusterSafe、同 identifier 并发 Acquire 经 internal/keyedlock 串行化）为最后已公告 breaking；v0.19.0 显式 additive（WithSemaphorePrefix/WithRetryJitter，默认行为不变）、v0.20.0 无 distlock 变更。故稳定承诺自 v0.19.0（最后 breaking v0.18.0 的下一发布版）起算。
+
+  # ── Experimental（5 个）：零生产消费方 / internal 内部件 ──
+  - pkg: ratelimit
+    level: Experimental
+    since: v0.16.0
+    reason: 限流组件（PeriodLimit 固定窗口 + TokenLimiter + Redis 故障本地桶降级三态、ResilientLimiter/降级守卫 fallback）。按本清单口径实测消费方 0 个仓 0 个 import 文件——零生产下游按口径默认 Experimental，升级风险自负。破坏史：v0.15.0 BREAKING（构造期）#168 NewPeriodLimit/NewTokenLimiter 构造期校验 store 非 nil（nil store panic 时机前移）为最后已公告 breaking；v0.16.9 显式零 breaking，v0.17.0 P2-8 固定窗口永久键补 EXPIRE 与 v0.18.0 降级快路径先查 ctx.Err() 均属向已声明契约收敛的修复。最后 breaking v0.15.0 的下一发布版为 v0.16.0，since 记 v0.16.0；首个真实消费方接手后再评估转 Stable。
+  - pkg: internal/ctxerr
+    level: Experimental
+    since: v0.15.0
+    reason: internal 错误分类单源（Redis 故障降级路径对 ctx 取消/超时与真故障的判别，distlock/guard、ratelimit/fallback 消费）。internal/ 包：Go 编译期即禁止模块外 import，实测外部消费方恒为 0，按口径书「internal/ 内部件默认 Experimental」定级。v0.15.0 首次随版发布，since 记 v0.15.0。
+  - pkg: internal/keyedlock
+    level: Experimental
+    since: v0.18.0
+    reason: internal 条带锁单源（同 identifier 并发 Acquire 串行化「脚本+beginSession」，v0.18.0 深度审计 #252 引入，semaphore 消费）。internal/ 包：外部不可 import、消费方恒为 0，按口径书定级 Experimental。v0.18.0 首次随版发布，since 记 v0.18.0。
+  - pkg: internal/redisslot
+    level: Experimental
+    since: v0.18.0
+    reason: internal Cluster slot 实算单源（CRC16-XMODEM % 16384 + hash-tag 语义复刻，v0.18.0 收口引入，pipeline/cache/distlock 共用；多键原子路径「同 slot」从字符串构造承诺改运行期实算的判据面）。internal/ 包：外部不可 import、消费方恒为 0，定级 Experimental。v0.18.0 首次随版发布，since 记 v0.18.0。
+  - pkg: internal/ttl
+    level: Experimental
+    since: v0.18.0
+    reason: internal ttlMillis 毫秒护栏单源（v0.18.0 把 cache 与 distlock 两份逐字相同实现及其「互相 % 对齐」注释收编为一份）。internal/ 包：外部不可 import、消费方恒为 0，定级 Experimental。v0.18.0 首次随版发布，since 记 v0.18.0。
+
+# 本波无 Deprecated 包，也无已标 // Deprecated: 的导出符号——symbols 段留空。
+# symbol 级退役登记口径（与 packages 段分工）：源码有 // Deprecated: 标记就必须
+# 在此注册 since/remove/reason/replacement 四件套；remove 为承诺删除的最晚版本，
+# 最新顶层 tag ≥ remove 而符号仍在 ⇒ 门禁判红。
+symbols:

@@ -14,6 +14,8 @@
 //   - 取**首个** '{' 与其后**首个** '}' 之间的内容为 tag；空内容（"{}"）与
 //     无闭合视为无 tag，回退整键哈希（Redis cluster spec 原文行为）；
 //   - slot = CRC16-XMODEM(key 或 tag 字节) % 16384。
+//
+// 生命周期: Experimental
 package redisslot
 
 import (

@@ -45,3 +45,72 @@ jobs:
           REDIS_ADDR: '127.0.0.1:6379'
           GOWORK: 'off'
         run: go test -tags=integration ./... -count=1 -v
+
+
+  # API 生命周期门禁：api-lifecycle.yaml 清单 ↔ 包注释标记 ↔ 生产包集合 ↔
+  # docs/api-compat.md 承诺表，四处一致才绿（新增包未登记 / level 与标记不一致 /
+  # 标记缺失或重复 / compat 表与清单劈叉 ⇒ 红）。
+  #
+  # 为什么判据脚本住在 matrix-tools 而不是本仓：判据逻辑放治理仓，本仓只留声明面
+  # （清单 + 包注释标记 + docs/api-compat.md），消费方依赖图不受影响。
+  # 与 middleware / pkg 仓同一套范式。
+  #
+  # ★ 判据源由**本仓声明**（data/matrix_tools_ref），钉不可变 commit SHA——
+  #   不按分支名取源（分支会移动 ⇒ 判据随 main 漂移 ⇒ 同一轮 CI 里各仓验的
+  #   是不同版本的判据）；文件缺失/为空/形态非法 ⇒ 直接判红，绝不隐式退回 main。
+  api-lifecycle:
+    name: API Lifecycle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # remove（删除期限）判据要读**顶层 vX.Y.Z tag**：checkout 默认
+          # fetch-depth: 1 且不取 tag ⇒ 门禁判不了最新版本。全史检出不贵
+          # （本仓小），换「到期未删」这一面可判。
+          fetch-depth: 0
+      - name: Determine matrix-tools ref（本仓声明的源状态）
+        id: src
+        run: |
+          if [ ! -f data/matrix_tools_ref ]; then
+            echo "::error::缺少 data/matrix_tools_ref——必须显式声明 matrix-tools 源状态，不能隐式退回 main（matrix-tools#397）"
+            exit 1
+          fi
+          ref=$(tr -d '[:space:]' < data/matrix_tools_ref)
+          if [ -z "$ref" ]; then
+            echo "::error::data/matrix_tools_ref 为空/纯空白——必须显式声明 matrix-tools 源状态（matrix-tools#397）"
+            exit 1
+          fi
+          if ! printf '%s\n' "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::data/matrix_tools_ref 必须是 40 位小写十六进制提交 SHA（当前：$ref）——分支/tag 会移动，不能作为源状态声明（matrix-tools#397）"
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: 取判据脚本（治理仓 matrix-tools，按本仓声明的不可变 SHA）
+        # ★ 取源失败必须可见：不吞 stderr，并显式打出取到的 SHA。
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/matrix-tools"
+          git clone --quiet https://github.com/oekit/matrix-tools.git "$dir"
+          git -C "$dir" fetch --quiet origin "${{ steps.src.outputs.ref }}"
+          git -C "$dir" checkout --quiet "${{ steps.src.outputs.ref }}"
+          if [ ! -f "$dir/scripts/api_lifecycle_gate.py" ]; then
+            echo "::error::取到的 matrix-tools 快照里没有 scripts/api_lifecycle_gate.py——判据源不对（判不了 ≠ 通过）"
+            exit 1
+          fi
+          echo "::notice::API 生命周期判据取自 matrix-tools@${{ steps.src.outputs.ref }}（本仓 data/matrix_tools_ref 声明）"
+          echo "GATE_DIR=$dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: 门禁判据（清单 ↔ 包注释 ↔ 生产包集合 ↔ compat 承诺表）
+        # 本仓无嵌套模块（仅根 go.mod；生产包为 . / cache / distlock / ratelimit /
+        # internal/ctxerr / internal/keyedlock / internal/redisslot / internal/ttl）
+        # ⇒ 模块循环只有根模块一次调用。
+        run: |
+          set -euo pipefail
+          for mod in .; do
+            echo "::notice::检查模块：$mod"
+            python3 "$GATE_DIR/scripts/api_lifecycle_gate.py" --repo "$mod" --check-compat-doc
+          done
+      - name: 判据自测（门禁自己抓得住各类漂移）
+        run: python3 "$GATE_DIR/scripts/api_lifecycle_gate_selftest.py"

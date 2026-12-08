@@ -140,4 +140,6 @@
 //   - 零可观测性注入：不内置 metrics/logx，故障切换对调用方透明；需要
 //     观测时在业务层包装判定结果
 //   - 单机限流请直接用 golang.org/x/time/rate，本包解决的是跨实例全局配额
+//
+// 生命周期: Experimental
 package ratelimit
