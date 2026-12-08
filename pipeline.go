@@ -3,11 +3,13 @@ package redisx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/oekit/pkg/contextx"
+	"github.com/oekit/redisx/internal/redisslot"
 )
 
 // Pipeline 是 redis.Pipeliner 的键前缀代理：管道上排队的命令与单发命令同口径，
@@ -42,6 +44,23 @@ import (
 //
 // Redis 版本要求：根包命令面假定 Redis >= 6.2（如 GETDEL）；管道不做
 // 老版本回退探测（unknown command 只在 Exec 时暴露，无法在排队期分叉）。
+//
+// 多键命令与分片客户端（redisx#342）：单机/哨兵/主从下 Del/Exists 的多键
+// 是普通多键语义；分片客户端（*redis.ClusterClient/*redis.Ring）下，单条
+// 多键命令只能安全服务「同一 slot/分片」的键——建议多键共享非空 hash-tag
+// "{tag}"（Cluster 按tag算 slot，Ring 的一致性哈希路由同样先取 tag，一套
+// 键写法两端生效）。违反时两类客户端行为不同且都不安全：Cluster 在 Exec
+// 时报 CROSSSLOT；Ring 的单条命令按**首键**路由（go-redis cmdShard），只
+// 命中单一分片——其余键被**静默**漏删/漏探（无任何错误信号）。为此本类型
+// 在**排队期**立约：Del/Exists 多键（len>1）的物理键经实算跨 slot
+// （Cluster，redisslot.SameSlot CRC16 实算）或跨分片（Ring，
+// GetShardClientForKey 实算）时直接拒绝——返回的 *redis.IntCmd 已携带
+// [ErrCrossSlotKeys]（errors.Is 可判定），该命令**不进入管道**（Len 不含、
+// Exec/ExecChecked 不执行），排队后立即读 cmd.Err() 即可感知。跨 slot 的
+// 删除/探测请分多次单键排队（同一管道仍合并在一次网络往返），或整批走
+// cache.RedisCache.DelBatch。单键调用（len(keys)<2）不做校验；同 slot/同
+// 分片多键照常单命令排队，语义不变。自封装 UniversalClient 包装器不会被
+// 识别为分片形态（与 cache 包同口径：分片部署请直接使用官方客户端类型）。
 type Pipeline struct {
 	client *Client
 	pipe   redis.Pipeliner
@@ -175,16 +194,93 @@ func (p *Pipeline) GetDel(ctx context.Context, key string) *redis.StringCmd {
 
 // ==================== Key 操作 ====================
 
+// ErrCrossSlotKeys 表示 Pipeline.Del/Exists 的多键在分片客户端
+// （*redis.ClusterClient/*redis.Ring）下被排队期拒绝（redisx#342）：实算
+// 跨 slot（Cluster，redisslot.SameSlot）或跨分片（Ring，
+// GetShardClientForKey）。错误经 fmt.Errorf %w 包装，errors.Is 判定本哨兵；
+// 文案携带操作名、键集与修法（共享非空 hash-tag / 逐键排队 /
+// cache.RedisCache.DelBatch）。被拒命令不进入管道（Len 不含、
+// Exec/ExecChecked 不执行），错误只在 Del/Exists 返回的 *redis.IntCmd 上。
+var ErrCrossSlotKeys = errors.New("redisx: pipeline Del/Exists 多键不在同一 slot/分片（分片客户端已排队期拒绝）")
+
+// rejectCrossSlotKeys 是 Del/Exists 的排队期立约（redisx#342，详见
+// [Pipeline] 类型 godoc「多键命令与分片客户端」）：len<2 恒放行；分片
+// 客户端下用**客户端自己的路由语义**逐形态实算——Cluster 按 CRC16 slot
+// （redisslot.SameSlot，与 go-redis clusterKeySlot 同一套 hash-tag 规则）、
+// Ring 按 ring 一致性哈希（GetShardClientForKey，与 cmdShard 同一路由
+// 函数）——跨 slot/分片即返回包装 [ErrCrossSlotKeys] 的错误。单机/哨兵/
+// 主从（含自封装包装器）恒放行，既有行为零改动。
+func rejectCrossSlotKeys(op string, raw redis.UniversalClient, keys []string) error {
+	if len(keys) < 2 {
+		return nil
+	}
+	switch typed := raw.(type) {
+	case *redis.ClusterClient:
+		if redisslot.SameSlot(keys...) {
+			return nil
+		}
+		return fmt.Errorf("%w: %s 多键 %v 跨 Cluster slot——Exec 将报 CROSSSLOT；请让多键共享非空 hash-tag（如 {app}:u1/{app}:u2）、分多次单键排队（同一管道仍合并一次往返）或改用 cache.RedisCache.DelBatch", ErrCrossSlotKeys, op, keys)
+	case *redis.Ring:
+		// Ring 不按 CRC16 slot 路由（SameSlot 证明不了同分片）：单条命令
+		// 一律发给首键所在分片，跨分片多键被静默截断。用 Ring 自己的
+		// 路由函数逐键实算，不等即拒绝。
+		first, err := typed.GetShardClientForKey(keys[0])
+		if err != nil {
+			return fmt.Errorf("%w: %s 多键无法解析 Ring 分片（首键 %q）: %v", ErrCrossSlotKeys, op, keys[0], err)
+		}
+		for _, k := range keys[1:] {
+			other, err := typed.GetShardClientForKey(k)
+			if err != nil {
+				return fmt.Errorf("%w: %s 多键无法解析 Ring 分片（键 %q）: %v", ErrCrossSlotKeys, op, k, err)
+			}
+			if other != first {
+				return fmt.Errorf("%w: %s 多键 %v 跨 Ring 分片——按首键路由只会命中单一分片、其余键静默缺效；请让多键共享非空 hash-tag（Ring 路由同样先取 tag）、分多次单键排队或改用 cache.RedisCache.DelBatch", ErrCrossSlotKeys, op, keys)
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 // Del 删除一个或多个 key。
+//
+// 多键与分片客户端的立约（redisx#342，详见 [Pipeline] 类型 godoc
+// 「多键命令与分片客户端」）：单机/哨兵/主从保持裸 DEL 多键语义不变；
+// *redis.ClusterClient 下多键物理键必须同 slot、*redis.Ring 下必须同
+// 分片——违反时本方法在**排队期**直接拒绝：返回的 *redis.IntCmd 已携带
+// [ErrCrossSlotKeys]（errors.Is 可判定），命令不进入管道（Len 不含、
+// Exec/ExecChecked 不执行），不再等 Exec 才报 CROSSSLOT，在 Ring 下更
+// 不再静默只删首键分片。跨 slot 删除请分多次单键排队（同一管道仍合并
+// 一次往返）或改用 cache.RedisCache.DelBatch；单键调用不做校验。
 func (p *Pipeline) Del(ctx context.Context, keys ...string) *redis.IntCmd {
 	ctx = contextx.OrBackground(ctx)
-	return p.pipe.Del(ctx, p.client.convertKeys(keys)...)
+	fullKeys := p.client.convertKeys(keys)
+	if err := rejectCrossSlotKeys("Del", p.client.Client(), fullKeys); err != nil {
+		cmd := redis.NewIntCmd(ctx)
+		cmd.SetErr(err)
+		return cmd
+	}
+	return p.pipe.Del(ctx, fullKeys...)
 }
 
 // Exists 检查 key 是否存在。
+//
+// 多键与分片客户端的立约与 [Pipeline.Del] 完全同口径（redisx#342）：分片
+// 客户端下跨 slot（Cluster）/跨分片（Ring）的多键在**排队期**被拒绝——
+// 返回的 *redis.IntCmd 已携带 [ErrCrossSlotKeys]，命令不进入管道；否则
+// Cluster 等 Exec 报 CROSSSLOT、Ring 按首键路由只探单一分片（其余键
+// 静默按不存在计）。单机/哨兵/主从与同 slot 多键语义不变；单键调用
+// 不做校验。
 func (p *Pipeline) Exists(ctx context.Context, keys ...string) *redis.IntCmd {
 	ctx = contextx.OrBackground(ctx)
-	return p.pipe.Exists(ctx, p.client.convertKeys(keys)...)
+	fullKeys := p.client.convertKeys(keys)
+	if err := rejectCrossSlotKeys("Exists", p.client.Client(), fullKeys); err != nil {
+		cmd := redis.NewIntCmd(ctx)
+		cmd.SetErr(err)
+		return cmd
+	}
+	return p.pipe.Exists(ctx, fullKeys...)
 }
 
 // Expire 设置 key 的过期时间。
