@@ -27,6 +27,16 @@ const defaultNullTTL = cache.DefaultNullTTL
 // defaultTTL 是 RedisConfig.TTL 未设置（0）时的缺省缓存 TTL。
 const defaultTTL = 24 * time.Hour
 
+// defaultMGetChunkSize 是 MGet 单批 MGET 的键数上限（#341）：裸 MGET 无
+// 上限——一次发 5 万键会撑大单次请求/回复缓冲（Redis 协议单回复、慢键
+// 长尾拖住整批），按固定批量切片循环、结果汇总，单批语义与整批一致。
+const defaultMGetChunkSize = 500
+
+// mgetChunkSize 是 MGet 生效的分批大小。包内 var 而非 const：测试可注入
+// 更小值钉住分批次数（同 distlock.releaseTimeout 先例；生产恒等于
+// defaultMGetChunkSize）。运行期按 <=0 回退缺省处理，不会死循环。
+var mgetChunkSize = defaultMGetChunkSize
+
 // RedisConfig 配置 Redis 缓存实例。
 type RedisConfig[T any] struct {
 	// Prefix key 前缀，如 "app:user:"。
@@ -85,6 +95,10 @@ type RedisCache[T any] struct {
 	// degradedWarn 保证「不可镜像键降级」每实例只 Warn 一次（sync.Once），
 	// 避免每键/每请求刷屏。
 	degradedWarn sync.Once
+
+	// ringMGetWarn 保证「Ring 下 MGet 降级逐键 GET」每实例只 Warn 一次
+	// （sync.Once，#341），避免每批/每请求刷屏。
+	ringMGetWarn sync.Once
 }
 
 // 编译期接口契约：RedisCache 实现 data/cache 门面接口（泛型接口取具体
@@ -544,12 +558,27 @@ func (c *RedisCache[T]) DelBatch(ctx context.Context, keys ...string) error {
 	return nil
 }
 
-// MGet 批量获取（管道一次往返，契约见 pkg/cache.BatchGetter——缺席语义
-// 与 (nil, nil) 双关一致：不存在与 null marker 一律缺席；纯读不回填、
-// 不触发 Source）。损坏条目（反序列化失败）按 miss 缺席（#213，与
-// getInternal 单键口径一致），不整批报错。
+// MGet 批量获取（契约见 pkg/cache.BatchGetter——缺席语义与 (nil, nil)
+// 双关一致：不存在与 null marker 一律缺席；纯读不回填、不触发 Source）。
+// 损坏条目（反序列化失败）按 miss 缺席（#213，与 getInternal 单键口径
+// 一致），不整批报错。
+//
 // 缺席键的消费方应回退 GetOrLoad——真 miss 回源回填，marker 命中在
 // 本实现的 GetOrLoad 内短路，两种情况都不会重复回源。
+//
+// 客户端形态与执行路径（#341）：
+//   - 单节点/哨兵/主从：按 [defaultMGetChunkSize]（500）键/批切片循环发
+//     单条 MGET，逐批汇总——大批次（如 5 万键）不再一次性发送，单批语义
+//     与整批一致，结果口径不变；
+//   - *redis.ClusterClient：go-redis v9.24+ 对 MGET 等多键命令原生按
+//     slot 拆分、逐分片执行并按原键序合并（executeMultiShard），跨 slot
+//     不缺键；本方法的分批上限依然生效（分批在客户端发起前完成）；
+//   - *redis.Ring：go-redis 对单条命令一律按**首键**的 ring 一致性哈希
+//     路由（cmdShard），MGET 不按分片拆分——其余分片的键被**静默**当
+//     miss 返回。本实现自动降级为**逐键 GET**（每键一次往返，命中/缺席/
+//     损坏口径与分批路径完全一致），并在每实例首次遇到时 Warn 一次
+//     （不刷屏）；需要批量读性能请迁移 ClusterClient（v9.24+ 原生按
+//     slot 分片）。
 func (c *RedisCache[T]) MGet(ctx context.Context, keys ...string) (map[string]*T, error) {
 	ctx = contextx.OrBackground(ctx)
 	if len(keys) == 0 {
@@ -559,12 +588,35 @@ func (c *RedisCache[T]) MGet(ctx context.Context, keys ...string) (map[string]*T
 	for i, key := range keys {
 		fullKeys[i] = c.fullKey(key)
 	}
-	res, err := c.client.MGet(ctx, fullKeys...).Result()
-	if err != nil {
-		return nil, pkgerrors.Wrapf(err, "cache mget")
+
+	// Ring 降级（#341）：裸 MGET 按首键路由只命中单一分片，其余分片键
+	// 静默缺键（连错误都没有）。逐键 GET 是唯一对全分片正确的读法。
+	if redisslot.IsRing(c.client) {
+		c.warnRingMGetDegraded()
+		return c.mGetBySingleGet(ctx, keys, fullKeys)
 	}
 
+	chunk := mgetChunkSize
+	if chunk <= 0 {
+		chunk = defaultMGetChunkSize
+	}
 	out := make(map[string]*T, len(keys))
+	for start := 0; start < len(keys); start += chunk {
+		end := min(start+chunk, len(keys))
+		if err := c.mGetBatch(ctx, keys[start:end], fullKeys[start:end], out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// mGetBatch 执行**一批** MGET 并把命中真值合并进 out（keys 与 fullKeys
+// 等长对齐；解码口径见 decodeBatchEntry）。
+func (c *RedisCache[T]) mGetBatch(ctx context.Context, keys, fullKeys []string, out map[string]*T) error {
+	res, err := c.client.MGet(ctx, fullKeys...).Result()
+	if err != nil {
+		return pkgerrors.Wrapf(err, "cache mget")
+	}
 	for i, raw := range res {
 		if raw == nil {
 			continue // key 不存在
@@ -573,27 +625,67 @@ func (c *RedisCache[T]) MGet(ctx context.Context, keys ...string) (map[string]*T
 		if !ok {
 			continue
 		}
-		if s == nullValue {
-			continue // null marker 命中：缺席（消费方回退 GetOrLoad 享受短路）
+		if v, ok := c.decodeBatchEntry(keys[i], s); ok {
+			out[keys[i]] = v
 		}
-		// 升级兼容（#258，与 getInternal 同口径）：旧版本 Set(key, nil) 写出
-		// 的精确 "null" 按 miss 缺席，消费方回退 GetOrLoad 时回源覆盖自愈。
-		if c.isLegacyJSONNull([]byte(s)) {
-			continue
+	}
+	return nil
+}
+
+// mGetBySingleGet 是 Ring 形态的降级读路径（#341）：逐键 GET，每键一次
+// 往返。任一键传输级失败即整批报错（与 MGET 单命令的失败口径一致——
+// 返回 nil map, err，不给「半结果」）；缺席与损坏条目的判定与分批路径
+// 共用 decodeBatchEntry，口径不漂移。
+func (c *RedisCache[T]) mGetBySingleGet(ctx context.Context, keys, fullKeys []string) (map[string]*T, error) {
+	out := make(map[string]*T, len(keys))
+	for i, fullKey := range fullKeys {
+		data, err := c.client.Get(ctx, fullKey).Bytes()
+		if err != nil {
+			if errors.Is(err, redis.Nil) {
+				continue // key 不存在：缺席
+			}
+			return nil, pkgerrors.Wrapf(err, "cache mget")
 		}
-		if len(s) == 0 {
-			continue // 损坏条目按 miss（与 getInternal 口径一致）
+		if v, ok := c.decodeBatchEntry(keys[i], string(data)); ok {
+			out[keys[i]] = v
 		}
-		var v T
-		if err := c.cfg.Deserializer([]byte(s), &v); err != nil {
-			// 损坏条目按 miss 缺席（#213）：单键 getInternal 已归一为 miss，
-			// 此处口径对齐——一条坏数据不再让整批硬失败（其余命中键照常返回）。
-			c.log.Error("corrupt entry, treating as miss", "key", keys[i], logx.ErrKey, err)
-			continue
-		}
-		out[keys[i]] = &v
 	}
 	return out, nil
+}
+
+// decodeBatchEntry 解码批量读（MGET 元素 / 单键 GET 字节）命中的条目，
+// 返回 (值, 是否入结果)。null marker、旧 "null"（#258）、空/损坏条目
+// 一律缺席（false）——与 getInternal 单键口径逐项对齐；损坏只记日志
+// 不整批失败（#213）。两个读路径共用本判定，口径不再各写一份。
+func (c *RedisCache[T]) decodeBatchEntry(key, s string) (*T, bool) {
+	if s == nullValue {
+		return nil, false // null marker 命中：缺席（消费方回退 GetOrLoad 享受短路）
+	}
+	// 升级兼容（#258，与 getInternal 同口径）：旧版本 Set(key, nil) 写出
+	// 的精确 "null" 按 miss 缺席，消费方回退 GetOrLoad 时回源覆盖自愈。
+	if c.isLegacyJSONNull([]byte(s)) {
+		return nil, false
+	}
+	if len(s) == 0 {
+		return nil, false // 损坏条目按 miss（与 getInternal 口径一致）
+	}
+	var v T
+	if err := c.cfg.Deserializer([]byte(s), &v); err != nil {
+		// 损坏条目按 miss 缺席（#213）：单键 getInternal 已归一为 miss，
+		// 此处口径对齐——一条坏数据不再让整批硬失败（其余命中键照常返回）。
+		c.log.Error("corrupt entry, treating as miss", "key", key, logx.ErrKey, err)
+		return nil, false
+	}
+	return &v, true
+}
+
+// warnRingMGetDegraded 每实例一次性 Warn（sync.Once，#341）：Ring 下的
+// MGET 按首键路由会静默缺键，降级逐键 GET 是正确性换往返数的取舍，必须
+// 留一条可发现的告警，同时避免每批/每请求刷屏。
+func (c *RedisCache[T]) warnRingMGetDegraded() {
+	c.ringMGetWarn.Do(func() {
+		c.log.Warn("cache: *redis.Ring 的 MGET 只按首键路由（其余分片键被静默当 miss 返回），已降级为逐键 GET（往返数=键数）；批量读性能请迁移 ClusterClient（go-redis v9.24+ 原生按 slot 分片）")
+	})
 }
 
 // 编译期能力契约：RedisCache 具备批量读取能力。

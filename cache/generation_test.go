@@ -67,6 +67,18 @@ func (r *recordingClient) countMGet() int {
 	return len(r.mgetCalls)
 }
 
+// mgetSnapshot 返回每次 MGET 调用的键集快照（#341 分批断言用：逐批键数
+// 与整批键序不丢不重）。
+func (r *recordingClient) mgetSnapshot() [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][]string, len(r.mgetCalls))
+	for i, call := range r.mgetCalls {
+		out[i] = append([]string(nil), call...)
+	}
+	return out
+}
+
 func (r *recordingClient) countGet() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -77,6 +77,18 @@ func SameSlot(keys ...string) bool {
 	return true
 }
 
+// IsRing 判定客户端是否为 go-redis 的 *redis.Ring。与 [IsSharded] 只回答
+// 「是否分片形态」不同，本判定用于必须**区分** Cluster 与 Ring 的场景：
+// 二者对「单条多键命令」的正确性前提不同——ClusterClient 按 CRC16 slot
+// 路由（go-redis v9.24+ 的 MGET/DEL 等多键命令原生按 slot 拆分合并，
+// executeMultiShard）；Ring 对单条命令一律按**首键**的 ring 一致性哈希
+// 路由（cmdShard → sharding.GetByKey），多键不会拆分，跨分片即静默缺键。
+// nil client 与自封装 UniversalClient 包装器均返回 false。
+func IsRing(client redis.UniversalClient) bool {
+	_, ok := client.(*redis.Ring)
+	return ok
+}
+
 // IsSharded 判定客户端是否为分片形态（Cluster / Ring）：只有分片形态才
 // 受「多键同 slot/同分片」约束，单机/哨兵/主从不受影响。
 //
