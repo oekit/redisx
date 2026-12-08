@@ -1,3 +1,7 @@
+## [v0.20.0] — 2026-12-08
+
+- fix(cache): MGet 按 500 键分批并在 Ring 下自动降级逐键 GET + 一次性 Warn，修正 godoc（#341）; feat(pipeline): Del/Exists 排队期分片校验与 ErrCrossSlotKeys 哨兵立约（#342）
+
 ## [v0.19.0] — 2026-12-05
 
 - feat(distlock): v0.19.0 additive（默认行为不变）——Semaphore 新增 `WithSemaphorePrefix(prefix)` 命名空间前缀（有效键 prefix:key，空串/未设置=不加前缀保持 v0.18 键形态；owner 旁路键同源推导；tag 前缀可改善 Cluster 安全性；ErrKeyNotClusterSafe 文案携带有效键）；Lock 新增 `WithRetryJitter(ratio)` 重试间隔抖动（±ratio 均匀抖动，ratio=0 默认无抖动且保持 #178 严格上界行为，ratio>0 单次等待按剩余 timeout 截断；非法 ratio 构造期 panic）。配套 doc.go 选项速查与场景示例。
