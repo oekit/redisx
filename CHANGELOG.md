@@ -1,3 +1,7 @@
+## [v0.20.2] — 2026-12-10
+
+- fix(pipeline,cache): 审计 P3 收口实际随本版发布——Ring 关停错误 %w 双链穿透 + Lua 多键分片立约 godoc + MGet 包装器边界（#353）；勘误：v0.20.1 版本节提前声称了 #353 但 tag 未含其实现（发版声称劈叉，按 tag 不可重推纪律发本版补正）
+
 ## [v0.20.1] — 2026-12-10
 
 - feat(api-lifecycle): 接入 API 生命周期清单与门禁（--check-compat-doc）（#349）; fix(pipeline,cache): Ring 关停错误 %w 双链穿透 + Lua 多键分片立约 godoc + MGet 包装器边界（审计 P3 收口，#353）; docs: v0.19/v0.20 契约入 README（#348）; ci(security): 启用 CodeQL 定时扫描（oekit/oekit#388）
