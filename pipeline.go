@@ -226,12 +226,15 @@ func rejectCrossSlotKeys(op string, raw redis.UniversalClient, keys []string) er
 		// 路由函数逐键实算，不等即拒绝。
 		first, err := typed.GetShardClientForKey(keys[0])
 		if err != nil {
-			return fmt.Errorf("%w: %s 多键无法解析 Ring 分片（首键 %q）: %v", ErrCrossSlotKeys, op, keys[0], err)
+			// %w 双链：ErrCrossSlotKeys 保持排队期拒绝的可判定性，底层
+			// （如 Ring 已关停的 pool.ErrClosed）errors.Is 也可穿透——
+			// 「客户端关停」与「真跨分片」不该被同一哨兵吞掉语义。
+			return fmt.Errorf("%w: %s 多键无法解析 Ring 分片（首键 %q）: %w", ErrCrossSlotKeys, op, keys[0], err)
 		}
 		for _, k := range keys[1:] {
 			other, err := typed.GetShardClientForKey(k)
 			if err != nil {
-				return fmt.Errorf("%w: %s 多键无法解析 Ring 分片（键 %q）: %v", ErrCrossSlotKeys, op, k, err)
+				return fmt.Errorf("%w: %s 多键无法解析 Ring 分片（键 %q）: %w", ErrCrossSlotKeys, op, k, err)
 			}
 			if other != first {
 				return fmt.Errorf("%w: %s 多键 %v 跨 Ring 分片——按首键路由只会命中单一分片、其余键静默缺效；请让多键共享非空 hash-tag（Ring 路由同样先取 tag）、分多次单键排队或改用 cache.RedisCache.DelBatch", ErrCrossSlotKeys, op, keys)
@@ -440,24 +443,30 @@ func (p *Pipeline) ZCard(ctx context.Context, key string) *redis.IntCmd {
 // ==================== Lua 脚本 ====================
 
 // Eval 执行 Lua 脚本。
+//
+// 多键脚本的分片立约（#342 同族纪律）：单机/哨兵/主从零变化；
+// *redis.ClusterClient 下脚本按首键路由，KEYS 必须同 slot（跨 slot 服务端
+// 在 Exec 期报 CROSSSLOT）；*redis.Ring 下脚本同样只落首键分片——**其余
+// 分片上的 KEYS 读到的是空值（零错误）**，脚本拿到半真数据静默出错。跨
+// slot/分片的键集请共享非空 hash-tag（如 {app}:u1/{app}:u2）。
 func (p *Pipeline) Eval(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
 	return p.pipe.Eval(ctx, script, p.client.convertKeys(keys), args...)
 }
 
-// EvalSha 通过 SHA1 执行已缓存的 Lua 脚本。
+// EvalSha 通过 SHA1 执行已缓存的 Lua 脚本。多键键集的分片立约与 [Pipeline.Eval] 相同。
 func (p *Pipeline) EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
 	return p.pipe.EvalSha(ctx, sha1, p.client.convertKeys(keys), args...)
 }
 
-// EvalRO 执行只读 Lua 脚本。
+// EvalRO 执行只读 Lua 脚本。多键键集的分片立约与 [Pipeline.Eval] 相同。
 func (p *Pipeline) EvalRO(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
 	return p.pipe.EvalRO(ctx, script, p.client.convertKeys(keys), args...)
 }
 
-// EvalShaRO 通过 SHA1 执行已缓存的只读 Lua 脚本。
+// EvalShaRO 通过 SHA1 执行已缓存的只读 Lua 脚本。多键键集的分片立约与 [Pipeline.Eval] 相同。
 func (p *Pipeline) EvalShaRO(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
 	return p.pipe.EvalShaRO(ctx, sha1, p.client.convertKeys(keys), args...)
