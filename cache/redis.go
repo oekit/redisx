@@ -579,6 +579,11 @@ func (c *RedisCache[T]) DelBatch(ctx context.Context, keys ...string) error {
 //     损坏口径与分批路径完全一致），并在每实例首次遇到时 Warn 一次
 //     （不刷屏）；需要批量读性能请迁移 ClusterClient（v9.24+ 原生按
 //     slot 分片）。
+//
+// 判定边界（审计 P3-3 收口）：Ring 降级只识别**裸 *redis.Ring**——自定义
+// UniversalClient 包装器内的 Ring 不被识别（类型断言为 false），将按普通
+// 客户端走单条 MGET（跨分片键静默缺键）。包装 Ring 请自行逐键读取或用
+// 裸 Ring 构造本缓存。
 func (c *RedisCache[T]) MGet(ctx context.Context, keys ...string) (map[string]*T, error) {
 	ctx = contextx.OrBackground(ctx)
 	if len(keys) == 0 {

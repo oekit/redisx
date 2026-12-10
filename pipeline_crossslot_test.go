@@ -216,3 +216,28 @@ func TestPipeline_Del_Exists_RingContract(t *testing.T) {
 		t.Fatalf("同分片多键 Del = %d, %v, want 2（端到端删除成功）", n, err)
 	}
 }
+
+// TestPipeline_Del_RingClosed_UnderlyingErrorReachable 审计 P3-4 收口：
+// Ring 关停（零可用分片）时排队期拒绝返回的错误必须**双链可判定**——
+// errors.Is(ErrCrossSlotKeys) 保持排队期拒绝契约，底层 pool.ErrClosed 的
+// 语义也经 %w 穿透（错误文本含「client is closed」），「客户端关停」不再
+// 被跨分片哨兵吞掉。
+func TestPipeline_Del_RingClosed_UnderlyingErrorReachable(t *testing.T) {
+	_, ringClient, _, _, _ := newFakeShardedClients(t)
+	// 关停底层 Ring：GetShardClientForKey 将返回 pool.ErrClosed
+	if err := ringClient.Client().Close(); err != nil {
+		t.Fatalf("close ring: %v", err)
+	}
+	pipe := ringClient.Pipeline()
+	cmd := pipe.Del(context.Background(), "p342:closed:a", "p342:closed:b")
+	err := cmd.Err()
+	if err == nil {
+		t.Fatal("关停 Ring 上的多键 Del 应在排队期报错，got nil")
+	}
+	if !errors.Is(err, ErrCrossSlotKeys) {
+		t.Fatalf("错误应携带 ErrCrossSlotKeys 哨兵，got %v", err)
+	}
+	if !strings.Contains(err.Error(), "client is closed") {
+		t.Fatalf("底层关停错误应经 %%w 穿透进文本，got %v", err)
+	}
+}
