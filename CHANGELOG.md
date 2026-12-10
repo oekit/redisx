@@ -1,3 +1,7 @@
+## [v0.20.1] — 2026-12-10
+
+- feat(api-lifecycle): 接入 API 生命周期清单与门禁（--check-compat-doc）（#349）; fix(pipeline,cache): Ring 关停错误 %w 双链穿透 + Lua 多键分片立约 godoc + MGet 包装器边界（审计 P3 收口，#353）; docs: v0.19/v0.20 契约入 README（#348）; ci(security): 启用 CodeQL 定时扫描（oekit/oekit#388）
+
 ## [v0.20.0] — 2026-12-08
 
 - fix(cache): MGet 按 500 键分批并在 Ring 下自动降级逐键 GET + 一次性 Warn，修正 godoc（#341）; feat(pipeline): Del/Exists 排队期分片校验与 ErrCrossSlotKeys 哨兵立约（#342）
