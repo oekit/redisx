@@ -472,9 +472,14 @@ func (l *RedisLocker) retryDelay() time.Duration {
 	if l.retryJitter <= 0 {
 		return interval
 	}
-	u := rand.Float64()
+	// 注入 jitter 源时不再白付一次全局 rand.Float64()（2026-12-10 第五波）：
+	// 两个随机源语义不同（全局源不可复现、注入源可复现），注入路径的
+	// 全局调用纯属浪费且会消耗全局池熵。
+	var u float64
 	if l.jitter != nil {
 		u = l.jitter()
+	} else {
+		u = rand.Float64()
 	}
 	d := time.Duration(float64(interval) * (1 + l.retryJitter*(2*u-1)))
 	if d <= 0 {

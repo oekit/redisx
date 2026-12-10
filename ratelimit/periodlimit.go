@@ -67,11 +67,12 @@ const (
 // 不可区分（与 TokenLimiter 兜底同口径）——需要显式观测「当前在 Redis 限
 // 还是在本地限」的用 [ResilientLimiter]（[Decision].Source）。
 type PeriodLimit struct {
-	period    int64 // 窗口秒数
-	quota     int64 // 窗口内配额
-	store     redis.Scripter
-	keyPrefix string
-	align     bool // 是否对齐自然周期
+	period        int64 // 窗口秒数（构造期归一化：period < 1s 抬升到 1s）
+	windowClamped bool  // 构造期窗口被抬升（亚秒 period 归一化）的事实，供 WindowClamped 查询
+	quota         int64 // 窗口内配额
+	store         redis.Scripter
+	keyPrefix     string
+	align         bool // 是否对齐自然周期
 
 	// closeOnce 守护 Close 防重入（仓规「Close + sync.Once」，2026-11-28
 	// 治理波 B1 契约燃尽）：stop（redisMonitor 内建 closeOnce）+ buckets
@@ -148,7 +149,9 @@ func WithRescueProbeTimeout(d time.Duration) PeriodOption {
 
 // NewPeriodLimit 创建固定窗口限流器。
 //
-// period 为窗口时长（按秒取整，不足 1s 按 1s）；quota 为窗口内配额（必须 > 0）；
+// period 为窗口时长（按秒取整，不足 1s 按 1s——亚秒 period 会被静默抬升，
+// 是否发生可用 [PeriodLimit.WindowClamped] 查询、实际值用
+// [PeriodLimit.EffectiveWindow] 读取）；quota 为窗口内配额（必须 > 0）；
 // store 为任意 go-redis v9 Scripter 实现（Client/ClusterClient/Ring）；
 // keyPrefix 为 key 命名空间，最终 Redis key 为 "keyPrefix:key"（keyPrefix
 // 为空时直接用 key）。同一 (keyPrefix, key) 的所有实例共享同一份配额。
@@ -167,15 +170,18 @@ func NewPeriodLimit(period time.Duration, quota int64, store redis.Scripter, key
 		panic("ratelimit: quota must be positive")
 	}
 	window := int64(period / time.Second)
+	clamped := false
 	if window < 1 {
 		window = 1
+		clamped = true
 	}
 	l := &PeriodLimit{
-		period:       window,
-		quota:        quota,
-		store:        store,
-		keyPrefix:    keyPrefix,
-		redisMonitor: newRedisMonitor(store),
+		period:        window,
+		windowClamped: clamped,
+		quota:         quota,
+		store:         store,
+		keyPrefix:     keyPrefix,
+		redisMonitor:  newRedisMonitor(store),
 	}
 	// 降级桶缓存注入 build 闭包（#242：自定义工厂/配额推导，单源缓存语义
 	// 见 bucketCache）；回切即清（#167）：Redis 恢复后进程内桶失去存在
@@ -200,6 +206,20 @@ func NewPeriodLimit(period time.Duration, quota int64, store redis.Scripter, key
 // 观测面失真）。需要弹性外壳时 dist 必须保持 RescueOff（默认）。
 func (l *PeriodLimit) Rescue() RescueMode {
 	return l.rescue
+}
+
+// WindowClamped 报告构造期窗口是否被抬升到 1s 下限（period < 1s 的归一化）。
+// 本包按 doc.go「零可观测性注入」边界不内置日志——钳值事实由本访问器
+// 显式暴露，需要告警的业务层在构造后立即查询（对齐 etcdx「抬升不静默」
+// 立约的口径：本包的明示形态是程序化查询而非日志）。
+func (l *PeriodLimit) WindowClamped() bool {
+	return l.windowClamped
+}
+
+// EffectiveWindow 返回生效窗口（构造期归一化后的实际值，恒 ≥ 1s；
+// 未钳值时与传入 period 相等，按秒取整）。
+func (l *PeriodLimit) EffectiveWindow() time.Duration {
+	return time.Duration(l.period) * time.Second
 }
 
 // Take 请求一个配额，返回判定结果。

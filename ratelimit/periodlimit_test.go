@@ -301,3 +301,27 @@ func TestNewPeriodLimit_NilOptionTolerated(t *testing.T) {
 		t.Fatalf("take after constructing with nil option = (%d, %v), want (Allowed, nil)", code, err)
 	}
 }
+
+// TestPeriodLimit_WindowClampAccessor 钉住亚秒窗口钳值的程序化明示
+// （2026-12-10 第五波；对齐 etcdx「抬升不静默」口径——本包按 doc.go
+// 「零可观测性注入」边界以查询访问器为明示形态）：亚秒 period 钳值事实
+// 可查（WindowClamped），实际生效窗口可读（EffectiveWindow）。
+func TestPeriodLimit_WindowClampAccessor(t *testing.T) {
+	store, _ := newTestStore(t)
+
+	sub := NewPeriodLimit(500*time.Millisecond, 5, store, "clamp")
+	if !sub.WindowClamped() {
+		t.Fatal("sub-second period must report WindowClamped()=true")
+	}
+	if got := sub.EffectiveWindow(); got != time.Second {
+		t.Fatalf("EffectiveWindow = %v, want 1s", got)
+	}
+
+	normal := NewPeriodLimit(2*time.Second, 5, store, "noclamp")
+	if normal.WindowClamped() {
+		t.Fatal("second-level period must report WindowClamped()=false")
+	}
+	if got := normal.EffectiveWindow(); got != 2*time.Second {
+		t.Fatalf("EffectiveWindow = %v, want 2s", got)
+	}
+}
