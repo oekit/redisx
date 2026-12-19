@@ -10,6 +10,9 @@
 //   - 支持 redis.UniversalClient（兼容单机、集群、哨兵模式）
 //   - 提供 Client() 方法获取原生客户端（用于 distlock、tracing 接入等场景）
 //   - Close(ctx) error 幂等关停（sync.Once；重复调用稳定返回同一结果）
+//   - key miss 归一助手 IsNil/GetString/HGetString（#375）：found=false 且
+//     err=nil 仅当服务端返回 Nil，超时/连接/服务端错误原样透传——业务判定
+//     key miss 不再需要直接 import go-redis，热路径也不必绕 Pipeline
 //
 // # 快速接入
 //
