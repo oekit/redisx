@@ -54,6 +54,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 | `.`（包名 `redisx`） | Stable | v0.18.0 | Redis 客户端封装根包：同一 minor 线内只 additive |
 | `cache` | Stable | v0.19.0 | Redis 缓存组件：同一 minor 线内只 additive |
 | `distlock` | Stable | v0.19.0 | 分布式锁组件：同一 minor 线内只 additive |
+| `kv` | Experimental | v0.21.0 | 后端中立 KV 门面（本地/Redis 双后端），零生产下游，不承诺兼容 |
 | `ratelimit` | Experimental | v0.16.0 | 限流 + 本地降级桶，零生产下游，不承诺兼容 |
 | `internal/ctxerr` | Experimental | v0.15.0 | internal 错误分类单源，外部不可 import |
 | `internal/keyedlock` | Experimental | v0.18.0 | internal 条带锁单源，外部不可 import |
@@ -90,6 +91,8 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
   v0.15.0 契约单源（无签名级破坏）、v0.17.0 Semaphore 会话纪元、v0.18.0
   Cluster 收口为最后已公告 breaking；v0.19.0 显式 additive（默认行为不变）。
   ⇒ 承诺自 **v0.19.0** 起算。
+- **kv**：oekit 工作区生产消费 0 仓 / 0 文件（redisx#377 新落地）⇒ **Experimental**，
+  `since` 记首次落地发布版 v0.21.0。
 - **ratelimit**：oekit 工作区直接消费 0 仓 / 0 文件 ⇒ **Experimental**；最后
   已公告 breaking 为 v0.15.0（#168 构造期 nil store 校验），下一发布版
   v0.16.0，`since` 记 v0.16.0。
