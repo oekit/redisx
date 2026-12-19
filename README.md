@@ -87,6 +87,28 @@ import redisotel "github.com/oekit/tracing/redisotel"
 _ = redisotel.InstrumentTracing(cli.Client()) // 无 SDK 时 noop
 ```
 
+key miss 归一助手（#375）：熔断器等故障判定需要区分「key 不存在」与
+「真实故障」，此前业务得直接 import go-redis 判定 `redis.Nil`——现在用
+`IsNil` / `GetString` / `HGetString` 即可，热路径单发命令直出 found 语义：
+
+```go
+value, found, err := cli.GetString(ctx, "user:123") // 前缀/超时与 Get 同口径
+switch {
+case err != nil:
+    breaker.Failure(err) // 真实故障：超时/连接错误/服务端错误原样透传
+case !found:
+    // key miss：不是故障，按业务缺省处理，不触发熔断
+default:
+    _ = value // 命中
+}
+
+// 拿到裸 error（含业务自己 %w 包装过的）时，用 IsNil 判定 key miss：
+if redisx.IsNil(err) { /* miss，非故障 */ }
+```
+
+语义：`found=false 且 err=nil` **仅**当服务端返回 Nil；`HGetString` 同口径
+（缺字段与缺 hash 同为 miss）。
+
 ## 边界
 
 - 缓存接口定义在 [pkg](https://github.com/oekit/pkg) 的 `cache` 子包；本仓 `cache` 是其 Redis 后端
