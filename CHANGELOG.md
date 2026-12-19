@@ -1,3 +1,9 @@
+## [v0.21.0] — 2026-12-19
+
+- feat: 导出 IsNil/GetString/HGetString key miss 归一助手（#375）——IsNil 委托 errors.Is(err, redis.Nil) 穿透 %w 包装；GetString/HGetString 返回 (value, found, err)，仅服务端 Nil 置 found=false，超时/连接/服务端错误原样透传；key 前缀与 Get/HGet 语义一致
+
+关联问题单：redisx#375。
+
 ## [v0.20.2] — 2026-12-10
 
 - fix(pipeline,cache): 审计 P3 收口实际随本版发布——Ring 关停错误 %w 双链穿透 + Lua 多键分片立约 godoc + MGet 包装器边界（#353）；勘误：v0.20.1 版本节提前声称了 #353 但 tag 未含其实现（发版声称劈叉，按 tag 不可重推纪律发本版补正）
