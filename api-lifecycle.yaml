@@ -43,7 +43,11 @@ packages:
     since: v0.19.0
     reason: 分布式锁组件（Locker/Semaphore/BruteForceGuard/Lockout/WithLock，pkg/distlock 契约单源消费方）。按本清单口径实测消费方 1 个仓 1 个生产 import 文件（oekit/data：distlock/shell.go）。破坏史：v0.15.0 refactor(distlock)! 契约单源（Locker 改 pkg 类型别名、哨兵改包级别名，无签名级破坏，告警路由改 pkg 侧）、v0.17.0 BREAKING Semaphore 会话纪元（Release/Renew 只作用于本实例 Acquire 的会话，跨实例代释放退役）、v0.18.0 BREAKING（Cluster 不可镜像形态前置 ErrKeyNotClusterSafe、同 identifier 并发 Acquire 经 internal/keyedlock 串行化）为最后已公告 breaking；v0.19.0 显式 additive（WithSemaphorePrefix/WithRetryJitter，默认行为不变）、v0.20.0 无 distlock 变更。故稳定承诺自 v0.19.0（最后 breaking v0.18.0 的下一发布版）起算。
 
-  # ── Experimental（5 个）：零生产消费方 / internal 内部件 ──
+  # ── Experimental（6 个）：零生产消费方 / internal 内部件 ──
+  - pkg: kv
+    level: Experimental
+    since: v0.21.0
+    reason: 后端中立 KV 门面子包（redisx#377）：Store 接口（GetString/SetString/Del/HGetString/HSet/HDel/Expire 七操作，(value,found,err) 三态与根包 GetString/HGetString 同型）+ 双后端——NewLocalStore 进程内 TTL map（LRU 上限 + 后台清扫 + 时钟注入，单机零 Redis）、NewRedisStore 委托根包三态助手；契约测试双后端同跑钉语义对齐（WRONGTYPE 互斥、惰性过期 DEL 计 0、EXPIRE 重置/非正 TTL 立即删）。按本清单口径实测消费方 0 个仓 0 个 import 文件——零生产下游按口径默认 Experimental，升级风险自负；自落地无 breaking，since 记首次落地发布版 v0.21.0。
   - pkg: ratelimit
     level: Experimental
     since: v0.16.0
