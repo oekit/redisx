@@ -72,6 +72,44 @@ GETDEL 等 6.2+ 命令；v0.16.x 及更早的 `<6.2` Lua 回退（`GetDelCompat`
 | `ratelimit` | 分布式限流——固定窗口 + 令牌桶（Lua 三态 + 故障本地兜底，存储抽象收 go-redis v9 的 `redis.Scripter` 接口） |
 | `kv` | 后端中立 KV 门面（redisx#377）：`Store` 接口七操作（string/hash 读写删 + Expire，`(value, found, err)` 三态与根包 GetString/HGetString 同型）——`NewLocalStore` 进程内 TTL map（LRU 上限 + 后台清扫 + 时钟注入）单机零 Redis、`NewRedisStore` 委托根包助手；契约测试双后端同跑钉语义对齐（WRONGTYPE 互斥 / 惰性过期 DEL 计 0 / EXPIRE 重置与立即删） |
 
+## 三种部署模式（#387）
+
+`NewClientFromConfig` 按 `redis.mode` 分派，旧配置（无 mode 字段）零改动 = 单节点：
+
+```yaml
+# 1. 单节点（缺省）
+redis: { host: "127.0.0.1", port: 6379, password: "...", db: 0 }
+
+# 2. 哨兵（go-redis 原生 FailoverClient，自动主从切换）
+redis:
+  mode: sentinel
+  masterName: mymaster
+  sentinelAddrs: ["s1:26379", "s2:26379"]
+  password: "..."
+
+# 3. 主从（无哨兵；host/port=主库，replicaAddrs=从库组）
+redis:
+  mode: masterslave
+  host: "10.0.0.1"      # 主库
+  port: 6379
+  replicaAddrs: ["10.0.0.2:6379", "10.0.0.3:6379"]
+```
+
+```go
+// 单节点 / 哨兵：单客户端（哨兵经 NewUniversalClient 自动选 FailoverClient）
+client, err := redisx.NewClientFromConfig(ctx, cfg)
+
+// 主从：返回主库（读写）+ 从库组（只读），读选择用 ReplicaPicker 轮询
+master, replicas, err := redisx.NewMasterReplicaFromConfig(ctx, cfg)
+picker, _ := redisx.NewReplicaPicker(master, replicas)
+rc := picker.Next() // 轮询从库，无从库回落主库
+```
+
+语义边界：主从模式初始化只建客户端组，不做 40+ 命令的读写分类重写
+（go-redis 对无哨兵主从无原生读写分拆——读扩散官方答案是 Sentinel 或
+Cluster）；从库故障的重试/熔断由调用方故障判定层负责。构造期校验全部
+fail-fast（#217 口径），探活失败回收全部客户端（#149 口径）。
+
 ## 快速使用
 
 ```go
