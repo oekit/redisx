@@ -1,3 +1,7 @@
+## [v0.24.0] — 2026-12-20
+
+- feat: RedisConfig 调优面 Tuning——三模式统一连接池/超时配置，yaml 可调（#392）
+
 ## [v0.23.0] — 2026-12-20
 
 - feat: Redis 初始化支持三部署模式（#387）——RedisConfig 扩展 mode 字段（旧配置零改动，缺省 single）：sentinel（MasterName+SentinelAddrs → go-redis 原生 FailoverClient 自动主从切换 + 构造期 Ping）/ masterslave（NewMasterReplicaFromConfig 返回主库+从库组，全量构造期探活失败回收全部 #149 口径；NewClientFromConfig 遇 masterslave fail-loud 指向新构造）+ ReplicaPicker 读选择原语（轮询从库、空从库回落主库，原子计数 -race；从库故障判定留给调用方故障层 #375 同源）；校验矩阵逐条 fail-fast 点名配置键 #217 口径；真哨兵集成 env-gated（REDISX_TEST_SENTINEL_*）
