@@ -1,3 +1,9 @@
+## [v0.23.0] — 2026-12-20
+
+- feat: Redis 初始化支持三部署模式（#387）——RedisConfig 扩展 mode 字段（旧配置零改动，缺省 single）：sentinel（MasterName+SentinelAddrs → go-redis 原生 FailoverClient 自动主从切换 + 构造期 Ping）/ masterslave（NewMasterReplicaFromConfig 返回主库+从库组，全量构造期探活失败回收全部 #149 口径；NewClientFromConfig 遇 masterslave fail-loud 指向新构造）+ ReplicaPicker 读选择原语（轮询从库、空从库回落主库，原子计数 -race；从库故障判定留给调用方故障层 #375 同源）；校验矩阵逐条 fail-fast 点名配置键 #217 口径；真哨兵集成 env-gated（REDISX_TEST_SENTINEL_*）
+
+关联问题单：redisx#387。
+
 ## [v0.22.0] — 2026-12-20
 
 - refactor(kv): redisx/kv 改造为 pkg/kv（v0.85.0 新中立面）的 Redis 后端适配器（#384，placement 复审：对照 distlock/cache 先例——中立契约+本地后端住 pkg、Redis 适配器住 redisx；本地后端零 Redis 概念却编译进 redisx 模块=go-redis 死重+名实不符）；RedisStore 委托根包三态助手不变，go-redis WRONGTYPE 边界归一为 pkgkv.ErrWrongType（errors.Is 跨后端一致）；契约测试改跑 pkg/kv/kvtest 套件（miniredis 全量场景，语义对齐证据由套件权威化）；feat: key miss 归一助手 IsNil/GetString/HGetString（#375）；pkg 地板 v0.85.0
