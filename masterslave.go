@@ -11,6 +11,7 @@ import (
 	pkgerrors "github.com/oekit/pkg/errors"
 
 	"github.com/oekit/pkg/contextx"
+	"github.com/redis/go-redis/v9"
 )
 
 // NewMasterReplicaFromConfig 从配置创建主从（无哨兵）拓扑的客户端组
@@ -69,7 +70,13 @@ func NewMasterReplicaFromConfig(ctx context.Context, cfg RedisConfig) (*Client, 
 		return nil, nil, err
 	}
 
-	master, err := NewClientFromAddr(masterAddr, cfg.Password, cfg.DB)
+	masterOpt := &redis.UniversalOptions{
+		Addrs:    []string{masterAddr},
+		DB:       cfg.DB,
+		Password: cfg.Password,
+	}
+	cfg.Tuning.applyTuning(masterOpt)
+	master, err := NewClient(masterOpt)
 	if err != nil {
 		return fail(err)
 	}
@@ -84,7 +91,13 @@ func NewMasterReplicaFromConfig(ctx context.Context, cfg RedisConfig) (*Client, 
 		if _, _, serr := net.SplitHostPort(ra); serr != nil {
 			return fail(pkgerrors.Wrapf(serr, "redisx: replicaAddrs[%d] %q 不是 host:port 形态", i, ra))
 		}
-		rc, cerr := NewClientFromAddr(ra, cfg.Password, cfg.DB)
+		replicaOpt := &redis.UniversalOptions{
+			Addrs:    []string{ra},
+			DB:       cfg.DB,
+			Password: cfg.Password,
+		}
+		cfg.Tuning.applyTuning(replicaOpt)
+		rc, cerr := NewClient(replicaOpt)
 		if cerr != nil {
 			return fail(cerr)
 		}

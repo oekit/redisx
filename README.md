@@ -105,6 +105,29 @@ picker, _ := redisx.NewReplicaPicker(master, replicas)
 rc := picker.Next() // 轮询从库，无从库回落主库
 ```
 
+### 连接池与超时调优（三模式统一，`redis.tuning`）
+
+零值字段不设置 ⇒ 落到生产缺省（DialTimeout 3s / Read·Write 2s /
+PoolTimeout 3s / MinIdleConns 2 / PoolSize = go-redis 缺省 10*GOMAXPROCS）；
+显式值必然覆盖缺省。三模式的**全部客户端**（含 masterslave 的主库与每个
+从库）统一应用同一份 tuning：
+
+```yaml
+redis:
+  mode: masterslave
+  host: "10.0.0.1"
+  port: 6379
+  replicaAddrs: ["10.0.0.2:6379"]
+  tuning:
+    poolSize: 100        # 0 = 10*GOMAXPROCS
+    minIdleConns: 5      # 0 = 2
+    poolTimeoutSec: 3    # 0 = 3
+    dialTimeoutSec: 2    # 0 = 3
+    readTimeoutSec: 2    # 0 = 2
+    writeTimeoutSec: 2   # 0 = 2
+    maxRetries: 1        # 0 = 3（go-redis 缺省；设小值适配幂等敏感场景）
+```
+
 语义边界：主从模式初始化只建客户端组，不做 40+ 命令的读写分类重写
 （go-redis 对无哨兵主从无原生读写分拆——读扩散官方答案是 Sentinel 或
 Cluster）；从库故障的重试/熔断由调用方故障判定层负责。构造期校验全部

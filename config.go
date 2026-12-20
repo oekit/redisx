@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	pkgerrors "github.com/oekit/pkg/errors"
 
@@ -39,6 +40,60 @@ type RedisConfig struct {
 	// ReplicaAddrs 是主从模式的从库地址组（masterslave 模式必填，≥1 个）；
 	// 主库即 Host/Port。
 	ReplicaAddrs []string `yaml:"replicaAddrs"`
+
+	// Tuning 是连接池与超时调优（可选；零值字段 = 不设置 ⇒ 落到 NewClient
+	// 的生产缺省：DialTimeout 3s / Read·Write 2s / PoolTimeout 3s /
+	// MinIdleConns 2 / PoolSize go-redis 缺省 10*GOMAXPROCS）。三种模式的
+	// 全部客户端（含 masterslave 的主库与每个从库）统一应用同一份 Tuning。
+	Tuning RedisTuning `yaml:"tuning"`
+}
+
+// RedisTuning 是连接池与超时的调优面（yaml 可调；#387 跟进）。零值字段
+// 不设置——NewClient 只对零值字段填生产缺省，显式值必然覆盖缺省。
+//
+// 字段语义与 go-redis 同名选项一一对应（秒单位，yaml 友好）：
+//   - PoolSize：连接池上限（0 = go-redis 缺省 10*GOMAXPROCS）；
+//   - MinIdleConns：最小空闲连接（0 = 缺省 2）；
+//   - PoolTimeoutSec：池等待超时秒数（0 = 缺省 3s——池满时最多等这么久）；
+//   - DialTimeoutSec：拨号超时秒数（0 = 缺省 3s）；
+//   - ReadTimeoutSec：单命令读超时秒数（0 = 缺省 2s）；
+//   - WriteTimeoutSec：单命令写超时秒数（0 = 缺省 2s）；
+//   - MaxRetries：网络错误重试次数（0 = go-redis 缺省 3；设 1 可关重试
+//     幂等敏感场景）。
+type RedisTuning struct {
+	PoolSize        int `yaml:"poolSize"`
+	MinIdleConns    int `yaml:"minIdleConns"`
+	PoolTimeoutSec  int `yaml:"poolTimeoutSec"`
+	DialTimeoutSec  int `yaml:"dialTimeoutSec"`
+	ReadTimeoutSec  int `yaml:"readTimeoutSec"`
+	WriteTimeoutSec int `yaml:"writeTimeoutSec"`
+	MaxRetries      int `yaml:"maxRetries"`
+}
+
+// applyTuning 把调优面写到 UniversalOptions（仅非零字段；零值留给
+// NewClient 的缺省填充——显式值必然覆盖缺省的机制由此成立）。
+func (t RedisTuning) applyTuning(o *redis.UniversalOptions) {
+	if t.PoolSize > 0 {
+		o.PoolSize = t.PoolSize
+	}
+	if t.MinIdleConns > 0 {
+		o.MinIdleConns = t.MinIdleConns
+	}
+	if t.PoolTimeoutSec > 0 {
+		o.PoolTimeout = time.Duration(t.PoolTimeoutSec) * time.Second
+	}
+	if t.DialTimeoutSec > 0 {
+		o.DialTimeout = time.Duration(t.DialTimeoutSec) * time.Second
+	}
+	if t.ReadTimeoutSec > 0 {
+		o.ReadTimeout = time.Duration(t.ReadTimeoutSec) * time.Second
+	}
+	if t.WriteTimeoutSec > 0 {
+		o.WriteTimeout = time.Duration(t.WriteTimeoutSec) * time.Second
+	}
+	if t.MaxRetries > 0 {
+		o.MaxRetries = t.MaxRetries
+	}
 }
 
 // RedisMode 是 Redis 部署拓扑。零值 "" 等价 ModeSingle（旧配置零改动）。
@@ -162,6 +217,7 @@ func newSentinelClient(ctx context.Context, cfg RedisConfig) (*Client, error) {
 		DB:         cfg.DB,
 		Password:   cfg.Password,
 	}
+	cfg.Tuning.applyTuning(opt)
 	client, err := NewClient(opt)
 	if err != nil {
 		return nil, err
