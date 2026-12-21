@@ -186,9 +186,9 @@
 // WithSemaphorePrefix("quota") 给全部 Redis 键加命名空间：上面的信号量实际
 // 使用 ZSET "quota:git-sync" 与 owner 旁路 hash "{quota:git-sync}:owner"。
 // 有效键 = prefix=="" ? key : prefix+":"+key——空串/未设置 = 不加前缀（保持
-// v0.18 行为）；与 Locker 的 WithPrefix("") 会生成 ":key" 的历史怪癖不同，
-// 本选项把空串定义为「无命名空间」。前缀原样拼接（已带尾部冒号会得到双
-// 冒号），owner 键与 Cluster 同 slot 校验均基于加前缀后的有效键。
+// v0.18 行为；与 Locker 的 WithPrefix("") 一致：空串 = 无命名空间）。前缀
+// 原样拼接（已带尾部冒号会得到双冒号），owner 键与 Cluster 同 slot 校验均
+// 基于加前缀后的有效键。
 //
 // Semaphore 的 key / identifier 契约（v0.18.0 硬化）：
 //
@@ -200,7 +200,7 @@
 //     推荐 "quota:{业务名}" 形态。
 //   - 命名空间前缀（v0.19.0，WithSemaphorePrefix）：全部 Redis 键统一加
 //     prefix+":"，有效键 = prefix=="" ? key : prefix+":"+key；空串/未设置
-//     = 不加前缀（与 Locker 的 WithPrefix("") 生成 ":key" 的历史怪癖不同）。
+//     = 不加前缀（与 Locker 的 WithPrefix("") 一致：空串 = 无前缀）。
 //   - identifier 必须**全局唯一**（推荐「实例 ID:任务 ID」）：会话 token 按
 //     identifier 绑定，Release/Renew 只作用于本实例 Acquire 建立的会话；
 //     无本地会话时 Release 是幂等 no-op。不支持凭 identifier 跨进程代释放
@@ -241,9 +241,9 @@
 //
 //   - WithSemaphorePrefix(prefix string) SemaphoreOption：给 Semaphore 的
 //     **全部** Redis 键加命名空间前缀。有效 key = prefix=="" ? key :
-//     prefix+":"+key；空串/未设置 = 不加前缀（v0.18 行为），与 Locker 的
-//     WithPrefix("") → ":key" 历史怪癖语义不同。owner 旁路键由有效键推导，
-//     Cluster 同 slot 校验与 ErrKeyNotClusterSafe 文案都使用有效键。
+//     prefix+":"+key；空串/未设置 = 不加前缀（v0.18 行为；与 Locker 的
+//     WithPrefix("") 一致）。owner 旁路键由有效键推导，Cluster 同 slot
+//     校验与 ErrKeyNotClusterSafe 文案都使用有效键。
 //   - WithRetryJitter(ratio float64) RedisLockerOption：给 Lock 的重试间隔
 //     加均匀随机抖动。实际等待 = interval×(1 + ratio×(2u-1))，u∈[0,1)，
 //     即 interval×(1±ratio)；ratio 合法范围 [0,1)，0（默认）不抖动、行为

@@ -78,10 +78,6 @@ type RedisCache[T any] struct {
 	client  redis.UniversalClient
 	cfg     RedisConfig[T]
 	nullTTL time.Duration
-	// defaultJSON 标记 Serializer/Deserializer 均为内置 JSON 实现（构造期
-	// 判定；仅此路径承认 legacy "null" 的升级兼容语义，自定义编解码器
-	// 自行定义字节语义）。
-	defaultJSON bool
 
 	// log 是 per-instance 日志（#120）：cfg.Logger 注入或缺省
 	// logx.Delegating("cache-redis")，构造期定死、运行期只读。
@@ -137,10 +133,7 @@ func NewRedisCache[T any](client redis.UniversalClient, cfg RedisConfig[T]) *Red
 		client:  client,
 		cfg:     cfg,
 		nullTTL: nullTTL,
-		// 默认编解码判定必须在下方「缺省填充」之前（填充后无法区分用户
-		// 显式传 defaultSerializer 与未传）。
-		defaultJSON: cfg.Serializer == nil && cfg.Deserializer == nil,
-		log:         logx.Delegating("cache-redis"),
+		log:     logx.Delegating("cache-redis"),
 		// 分片形态判定必须早于任何读写：决定世代守卫脚本与降级单键路径
 		// 的选择（P1-1）。nil client 落入 default ⇒ false，仅用于构造期
 		// 校验的实例不会真的发命令。
@@ -172,8 +165,6 @@ func (c *RedisCache[T]) Get(ctx context.Context, key string) (*T, error) {
 // getInternal 是 Get 的单键读入口，返回 (值, 是否命中 null marker, error)。
 // 命中 null marker 时返回 (nil, true, nil)；
 // key 不存在返回 (nil, false, nil)；
-// 命中旧版本 Set(key, nil) 写出的精确 "null" 时返回 (nil, false, nil)
-// （#258 升级兼容：按 miss 处理以便回源覆盖自愈）；
 // 命中有效值返回 (&T, false, nil)；
 // 命中损坏条目（反序列化失败）同样返回 (nil, false, nil)——与空字节同口径
 // 按 miss 处理（#213）。
@@ -193,9 +184,10 @@ func (c *RedisCache[T]) getInternal(ctx context.Context, key string) (*T, bool, 
 }
 
 // decodeEntry 解释条目原始字节，返回 (值, 是否命中 null marker)。
-// data 为 nil/空、旧版本 "null"、损坏条目一律按 miss 返回 (nil, false)；
-// 精确哨兵 nullValue 返回 (nil, true)。Get 与 GetOrLoad 的快照读共用同一
-// 判定，避免两个读入口口径漂移。
+// data 为 nil/空、损坏条目一律按 miss 返回 (nil, false)；
+// 精确哨兵 nullValue 返回 (nil, true)；其余字节按配置的 Deserializer
+// 解码（内置 JSON 下 "null" 遵循标准 json.Unmarshal 语义）。Get 与
+// GetOrLoad 的快照读共用同一判定，避免两个读入口口径漂移。
 func (c *RedisCache[T]) decodeEntry(key string, data []byte) (*T, bool) {
 	// 空值标记命中（仅认精确哨兵）：ekit 写入的 null marker 是 nullValue
 	// 字符串。len==0 曾一并当作 null——SetRaw/损坏写入的空字节会被永久
@@ -207,20 +199,6 @@ func (c *RedisCache[T]) decodeEntry(key string, data []byte) (*T, bool) {
 	}
 	if string(data) == nullValue {
 		return nil, true
-	}
-	// 升级兼容（#258）：旧版本 Set(key, nil) 经内置 JSON 序列化写出精确
-	// "null" 字节；json.Unmarshal("null", &result) 是无错 no-op ⇒ 旧实现
-	// 把它还原成 &T{} 零值伪命中，GetOrLoad 见 result != nil 直接返回、
-	// 永不回源。按 **miss**（而非 null marker）处理：标记会短路 Source，
-	// 旧条目将永远无法自愈；miss 让 GetOrLoad 回源并覆盖，首次读即修复。
-	// 仅内置编解码启用（自定义字节值域不替调用方解释）。
-	//
-	// ⚠️ 保留裁决（2026-12-04 深度审计 authoritative）：旧写侧 Set(nil) 的
-	// TTL 是 cfg.TTL（缺省 24h）或 SetWithTTL 任意值——与 NullTTL（仅
-	// null marker）无关；滚动升级中新读者可能先于旧写者上线，窗口未关闭。
-	// 本兼容保留至 0.18/1.0（成本=内置 JSON 路径一次精确字符串比较）。
-	if c.isLegacyJSONNull(data) {
-		return nil, false
 	}
 
 	var result T
@@ -404,11 +382,6 @@ func (c *RedisCache[T]) GetBytes(ctx context.Context, key string) ([]byte, error
 // cache.Cache[T] 接口跨后端语义分叉。写侧继续拒绝：新写入不应制造
 // 「存了个值、读出来是零值」的静默语义。表达「数据不存在」请走 GetOrLoad
 // 的 null marker（见 NullTTL），删除键请走 Del。
-//
-// 升级兼容（#258，保留裁决 2026-12-04）：v0.16.6 前旧代码经 Set(nil) 写出
-// 的 "null" 条目在**内置编解码器**下按 miss 读并回源自愈——旧写侧 TTL 是
-// cfg.TTL（缺省 24h）或 SetWithTTL 任意值，滚动升级窗口未关闭，本兼容
-// 至少保留至 0.18/1.0。
 func (c *RedisCache[T]) Set(ctx context.Context, key string, value *T) error {
 	ctx = contextx.OrBackground(ctx)
 	if value == nil {
@@ -659,17 +632,12 @@ func (c *RedisCache[T]) mGetBySingleGet(ctx context.Context, keys, fullKeys []st
 }
 
 // decodeBatchEntry 解码批量读（MGET 元素 / 单键 GET 字节）命中的条目，
-// 返回 (值, 是否入结果)。null marker、旧 "null"（#258）、空/损坏条目
-// 一律缺席（false）——与 getInternal 单键口径逐项对齐；损坏只记日志
-// 不整批失败（#213）。两个读路径共用本判定，口径不再各写一份。
+// 返回 (值, 是否入结果)。null marker、空/损坏条目一律缺席（false）——与
+// getInternal 单键口径逐项对齐；损坏只记日志不整批失败（#213）。两个读
+// 路径共用本判定，口径不再各写一份。
 func (c *RedisCache[T]) decodeBatchEntry(key, s string) (*T, bool) {
 	if s == nullValue {
 		return nil, false // null marker 命中：缺席（消费方回退 GetOrLoad 享受短路）
-	}
-	// 升级兼容（#258，与 getInternal 同口径）：旧版本 Set(key, nil) 写出
-	// 的精确 "null" 按 miss 缺席，消费方回退 GetOrLoad 时回源覆盖自愈。
-	if c.isLegacyJSONNull([]byte(s)) {
-		return nil, false
 	}
 	if len(s) == 0 {
 		return nil, false // 损坏条目按 miss（与 getInternal 口径一致）
@@ -745,17 +713,6 @@ func (c *RedisCache[T]) fullKey(key string) string {
 // 历史：v0.4.0 前哨兵为 "__NULL__"，可被 SetRaw 合法写入精确碰撞（写入
 // 字面 "__NULL__" 即被永久误判为"数据不存在"），故改为 \x00 保留前缀。
 const nullValue = "\x00oekit:null"
-
-// legacyJSONNull 是历史版本 Set(key, nil) 经内置 JSON 序列化写出的精确
-// 字节串（#258 升级兼容的判定值）。
-const legacyJSONNull = "null"
-
-// isLegacyJSONNull 判定条目是否为旧版本写出的 "null" 伪值。仅在内置
-// Serializer/Deserializer 下启用（defaultJSON）；自定义编解码器自行定义
-// 字节语义，本实现不替它把 "null" 解释成 miss。
-func (c *RedisCache[T]) isLegacyJSONNull(data []byte) bool {
-	return c.defaultJSON && string(data) == legacyJSONNull
-}
 
 func defaultSerializer[T any](v *T) ([]byte, error) {
 	return json.Marshal(v)

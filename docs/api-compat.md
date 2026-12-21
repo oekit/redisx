@@ -52,8 +52,8 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 | 包 | 级别 | since | 说明 |
 |---|---|---|---|
 | `.`（包名 `redisx`） | Stable | v0.18.0 | Redis 客户端封装根包：同一 minor 线内只 additive |
-| `cache` | Stable | v0.19.0 | Redis 缓存组件：同一 minor 线内只 additive |
-| `distlock` | Stable | v0.19.0 | 分布式锁组件：同一 minor 线内只 additive |
+| `cache` | Stable | v0.25.0 | Redis 缓存组件：同一 minor 线内只 additive（v0.25.0 BREAKING 删 #258 legacy "null" 兼容路径） |
+| `distlock` | Stable | v0.25.0 | 分布式锁组件：同一 minor 线内只 additive（v0.25.0 BREAKING 统一空前缀语义 `WithPrefix("")` = 无前缀） |
 | `kv` | Experimental | v0.21.0 | 后端中立 KV 门面（本地/Redis 双后端），零生产下游，不承诺兼容 |
 | `ratelimit` | Experimental | v0.16.0 | 限流 + 本地降级桶，零生产下游，不承诺兼容 |
 | `internal/ctxerr` | Experimental | v0.15.0 | internal 错误分类单源，外部不可 import |
@@ -85,12 +85,16 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 - **cache**：1 个消费仓 / 2 个生产 import 文件（`oekit/data`：rediscache/）。
   v0.16.11–v0.17.0 为深度审计收敛修复（gen 键旧形态随 TTL 自然过期并附升级
   说明）；v0.18.0 BREAKING（Cluster/Ring 不可镜像形态自动降级 + Warn，单机/
-  哨兵/主从不变）为最后已公告 breaking；v0.19.0 additive。⇒ 承诺自
-  **v0.19.0** 起算。
+  哨兵/主从不变）；v0.19.0 additive；v0.25.0 BREAKING（删除 #258 legacy
+  "null" 升级兼容路径：移除 `isLegacyJSONNull`/`defaultJSON`，内置 JSON 下
+  精确 `"null"` 恢复标准 `json.Unmarshal` 语义，不再特判为 miss）。⇒ 承诺自
+  **v0.25.0** 起算。
 - **distlock**：1 个消费仓 / 1 个生产 import 文件（`oekit/data`：distlock/shell.go）。
   v0.15.0 契约单源（无签名级破坏）、v0.17.0 Semaphore 会话纪元、v0.18.0
-  Cluster 收口为最后已公告 breaking；v0.19.0 显式 additive（默认行为不变）。
-  ⇒ 承诺自 **v0.19.0** 起算。
+  Cluster 收口；v0.19.0 显式 additive（默认行为不变）；v0.25.0 BREAKING
+  （统一空前缀语义：`WithPrefix("")` 表示无前缀、产出 `<key>`，与
+  `WithSemaphorePrefix` 一致，不再产出历史 `:key`）。⇒ 承诺自 **v0.25.0**
+  起算。
 - **kv**：oekit 工作区生产消费 0 仓 / 0 文件（redisx#377 新落地）⇒ **Experimental**，
   `since` 记首次落地发布版 v0.21.0。
 - **ratelimit**：oekit 工作区直接消费 0 仓 / 0 文件 ⇒ **Experimental**；最后
