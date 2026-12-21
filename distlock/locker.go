@@ -114,8 +114,10 @@ type RedisLocker struct {
 // RedisLockerOption 配置 RedisLocker 的可选参数。
 type RedisLockerOption func(*RedisLocker)
 
-// WithPrefix 设置锁 key 前缀，默认为 "lock"。
-// 例如 WithPrefix("fuxi") 生成 key "fuxi:lock:<user-key>"。
+// WithPrefix 设置锁 key 前缀，默认为 "lock"；有效键 = prefix=="" ? key :
+// prefix+":"+key。例如 WithPrefix("fuxi") 生成 key "fuxi:<user-key>"；
+// WithPrefix("") 表示无前缀（产出 "<user-key>"），与 Semaphore 的
+// [WithSemaphorePrefix] 空前缀语义一致。
 func WithPrefix(prefix string) RedisLockerOption {
 	return func(l *RedisLocker) { l.prefix = prefix }
 }
@@ -273,6 +275,9 @@ func (l *RedisLocker) logr() logx.Logger {
 }
 
 func (l *RedisLocker) lockKey(key string) string {
+	if l.prefix == "" {
+		return key
+	}
 	return l.prefix + ":" + key
 }
 

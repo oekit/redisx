@@ -169,9 +169,8 @@ func semaphoreOwnerKey(key string) string {
 //
 //	prefix == "" ? key : prefix + ":" + key
 //
-// 空串/未设置 = 不加前缀，保持 v0.18 行为。与 RedisLocker 的
-// [WithPrefix] 不同，后者对空串仍会拼出 ":key"（历史怪癖，为兼容保留）；
-// 本选项把空串定义为「无命名空间」，不产生前导冒号。
+// 空串/未设置 = 不加前缀，保持 v0.18 行为；与 RedisLocker 的 [WithPrefix]
+// 空前缀语义一致（空串 = 无命名空间，不产生前导冒号）。
 //
 // 全部键（主 ZSET、owner 旁路 hash）与所有 Lua 脚本统一经本方法取有效键：
 // owner 键由有效键推导，同 slot 判定与实算校验看到的是加前缀后的形态。
@@ -307,8 +306,7 @@ func newSemaphoreToken() (string, error) {
 //
 // 命名空间前缀（v0.19.0，[WithSemaphorePrefix]）：全部 Redis 键统一加
 // prefix+":"（空串 = 不加），owner 键与同 slot 校验均基于加前缀后的有效
-// 键；空串语义与 RedisLocker 的 WithPrefix("") 不同（后者生成 ":key"，
-// 见选项 godoc）。
+// 键；空串语义与 RedisLocker 的 WithPrefix("") 一致（空串 = 无前缀）。
 //
 // identifier 契约：必须**全局唯一**（推荐「实例 ID:任务 ID」）。Release/Renew
 // 只作用于本实例 Acquire 建立的会话（无本地会话时 Release 是幂等 no-op，
@@ -445,10 +443,9 @@ func WithSemaphoreOnLockLost(fn func(identifier string)) SemaphoreOption {
 // owner 旁路 hash "{quota:git-sync}:owner"（owner 键由有效键推导，集群
 // 同 slot 判定与校验针对加前缀后的形态）。
 //
-// 空串/未设置 = 不加前缀，行为与 v0.18 完全一致。与 RedisLocker 的
-// [WithPrefix] 有意不同：WithPrefix("") 仍会生成 ":<key>"（历史怪癖，为
-// 兼容存量调用方保留），本选项把空串定义为「无命名空间」，不产生前导
-// 冒号。前缀原样拼接、不做转义或冒号归一（prefix 已带尾部冒号会得到
+// 空串/未设置 = 不加前缀，行为与 v0.18 完全一致；与 RedisLocker 的
+// [WithPrefix] 空前缀语义一致（空串 = 无命名空间，不产生前导冒号）。
+// 前缀原样拼接、不做转义或冒号归一（prefix 已带尾部冒号会得到
 // "quota::<key>"），调用方自行保证拼接结果符合业务命名规范。
 //
 // 前缀可以改善 Cluster 安全性：带非空 hash-tag 的前缀（如 "{tenant}:"）

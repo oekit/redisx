@@ -21,6 +21,13 @@ func TestLocker_LockKey_DefaultPrefix(t *testing.T) {
 	}
 }
 
+func TestLocker_LockKey_EmptyPrefixNoPrefix(t *testing.T) {
+	l := NewRedisLocker(nil, WithPrefix(""))
+	if l.lockKey("mykey") != "mykey" {
+		t.Errorf("WithPrefix(\"\") 应无前缀产出 'mykey'，got %q", l.lockKey("mykey"))
+	}
+}
+
 func TestWithGracefulDegradation_TryLock(t *testing.T) {
 	l := NewRedisLocker(nil, WithGracefulDegradation())
 	ownerID, err := l.TryLock(context.TODO(), "key", time.Minute)

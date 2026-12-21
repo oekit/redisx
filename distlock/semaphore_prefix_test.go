@@ -20,7 +20,7 @@ import (
 // 统一看到加前缀后的形态。
 
 // TestSemaphore_FullKey_PrefixSemantics 钉住 fullKey 的拼接口径（空串 =
-// 不加前缀，与 RedisLocker.WithPrefix("") 的 ":key" 历史怪癖不同）。
+// 不加前缀，与 RedisLocker.WithPrefix("") 的空前缀语义一致）。
 func TestSemaphore_FullKey_PrefixSemantics(t *testing.T) {
 	cases := []struct {
 		name       string

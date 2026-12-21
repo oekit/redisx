@@ -36,12 +36,12 @@ packages:
     reason: Redis 客户端封装根包（NewClient 家族与命令面、Pipeline/TxPipeline 前缀管道与 Cluster slot 镜像、BloomFilter/Counter/SortedSet/HashListSet/StringOps 等装配与导出面，包名 redisx）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：redisx/shell.go、twolevel/bus.go；伞仓 oekit 的 matrix.go 仅 BOM 元数据字符串，不计 import）。破坏史：v0.11.0 BREAKING Pipeline()/TxPipeline() 返回类型、v0.14.0 BREAKING Client.Close 改 Close(ctx) error + 幂等（#148）、v0.16.0 BREAKING 删 Batch/NewBatch 旧类型（#161 终局）、v0.17.0 BREAKING GetDelCompat 全链删除（根包命令面自此假定 Redis >= 6.2）为最后已公告 breaking；v0.18.0 根包面（构造器统一容忍 nil 选项、NewBloomFilter 构造期校验）属对齐本仓既有 fail-fast 契约的收敛修复，v0.19.0/v0.20.0 additive（ErrCrossSlotKeys 新哨兵 + Del/Exists 排队期校验，成功路径不变）。故稳定承诺自 v0.18.0（最后 breaking v0.17.0 的下一发布版）起算。
   - pkg: cache
     level: Stable
-    since: v0.19.0
-    reason: Redis 缓存组件（GetOrLoad/世代守卫/null marker/降级快照、与 pkg SingleFlightCache 的并发组合契约）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：rediscache/shell.go、rediscache/generic.go；twolevel 二级缓存测试面另计）。破坏史：v0.16.11 回填代数守卫（#357）与 v0.17.0 深度审计修复波（P1-1 TOCTOU 快照、P1-2 跨 slot 每键 Lua、P2-1/P2-2 世代 token 化——gen 键旧形态随原 TTL 自然过期并带升级说明）均属收敛修复；v0.18.0 BREAKING（Cluster/Ring 分片下不可镜像形态自动降级无守卫单键路径 + 首次 Warn）为最后已公告 breaking，单机/哨兵/主从行为不变；v0.19.0 additive、v0.20.0 MGet 分批属收敛修复。故稳定承诺自 v0.19.0（最后 breaking v0.18.0 的下一发布版）起算。
+    since: v0.25.0
+    reason: Redis 缓存组件（GetOrLoad/世代守卫/null marker/降级快照、与 pkg SingleFlightCache 的并发组合契约）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：rediscache/shell.go、rediscache/generic.go；twolevel 二级缓存测试面另计）。破坏史：v0.16.11 回填代数守卫（#357）与 v0.17.0 深度审计修复波（P1-1 TOCTOU 快照、P1-2 跨 slot 每键 Lua、P2-1/P2-2 世代 token 化——gen 键旧形态随原 TTL 自然过期并带升级说明）均属收敛修复；v0.18.0 BREAKING（Cluster/Ring 分片下不可镜像形态自动降级无守卫单键路径 + 首次 Warn），单机/哨兵/主从行为不变；v0.19.0 additive、v0.20.0 MGet 分批属收敛修复；v0.25.0 BREAKING：删除 #258 legacy-upgrade 兼容路径（移除 isLegacyJSONNull/defaultJSON，内置 JSON 下精确 "null" 不再特判为 miss，解码恢复标准 json.Unmarshal 语义）。故稳定承诺自 v0.25.0（本轮 breaking 的下一发布版）起算。
   - pkg: distlock
     level: Stable
-    since: v0.19.0
-    reason: 分布式锁组件（Locker/Semaphore/BruteForceGuard/Lockout/WithLock，pkg/distlock 契约单源消费方）。按本清单口径实测消费方 1 个仓 1 个生产 import 文件（oekit/data：distlock/shell.go）。破坏史：v0.15.0 refactor(distlock)! 契约单源（Locker 改 pkg 类型别名、哨兵改包级别名，无签名级破坏，告警路由改 pkg 侧）、v0.17.0 BREAKING Semaphore 会话纪元（Release/Renew 只作用于本实例 Acquire 的会话，跨实例代释放退役）、v0.18.0 BREAKING（Cluster 不可镜像形态前置 ErrKeyNotClusterSafe、同 identifier 并发 Acquire 经 internal/keyedlock 串行化）为最后已公告 breaking；v0.19.0 显式 additive（WithSemaphorePrefix/WithRetryJitter，默认行为不变）、v0.20.0 无 distlock 变更。故稳定承诺自 v0.19.0（最后 breaking v0.18.0 的下一发布版）起算。
+    since: v0.25.0
+    reason: 分布式锁组件（Locker/Semaphore/BruteForceGuard/Lockout/WithLock，pkg/distlock 契约单源消费方）。按本清单口径实测消费方 1 个仓 1 个生产 import 文件（oekit/data：distlock/shell.go）。破坏史：v0.15.0 refactor(distlock)! 契约单源（Locker 改 pkg 类型别名、哨兵改包级别名，无签名级破坏，告警路由改 pkg 侧）、v0.17.0 BREAKING Semaphore 会话纪元（Release/Renew 只作用于本实例 Acquire 的会话，跨实例代释放退役）、v0.18.0 BREAKING（Cluster 不可镜像形态前置 ErrKeyNotClusterSafe、同 identifier 并发 Acquire 经 internal/keyedlock 串行化）；v0.19.0 显式 additive（WithSemaphorePrefix/WithRetryJitter，默认行为不变）、v0.20.0 无 distlock 变更；v0.25.0 BREAKING：统一空前缀语义，WithPrefix("") 表示无前缀（产出 "<key>"，与 Semaphore 的 WithSemaphorePrefix 一致），不再拼出历史 ":key"。故稳定承诺自 v0.25.0（本轮 breaking 的下一发布版）起算。
 
   # ── Experimental（6 个）：零生产消费方 / internal 内部件 ──
   - pkg: kv
