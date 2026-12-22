@@ -1,3 +1,7 @@
+## [v0.27.1] — 2026-12-23
+
+- fix(distlock): discardStateLocked 直接调用 cleanup（code_pattern R2 收口）
+
 ## [v0.27.0] — 2026-12-23
 
 - fix: single 模式应用 Tuning（UniversalOptions + applyTuning）；MaxRetries=-1 真正禁用重试
