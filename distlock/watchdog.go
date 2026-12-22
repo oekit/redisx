@@ -241,6 +241,16 @@ func (w *renewWatchdog) discardStateLocked() {
 	st.stopped = true
 }
 
+// cleanupState 调用所属类型的身份校验清理（#257）；返回是否真的摘除了本
+// state（未注入 cleanup 的单测构造视为成功）。清理/回调前复核 state 状态
+// 由 claimExit 统一承担。
+func (w *renewWatchdog) cleanupState() bool { //nolint:unparam // 返回是否摘除成功，测试断言使用
+	if w.cleanup == nil {
+		return true
+	}
+	return w.cleanup()
+}
+
 // closeDrained 关闭退出确认通道（nil 安全，drainOnce 幂等）：由续期
 // goroutine 的 defer 调用，测试经 [lockState.drained] 等待「不再有在途续期
 // 命令」的确定性同步点。
