@@ -74,27 +74,49 @@ func (c *Client) Publish(ctx context.Context, channel string, message any) *redi
 // ==================== Lua 脚本 ====================
 
 // Eval 执行 Lua 脚本。
+//
+// 多键脚本与分片客户端：*redis.ClusterClient 下 KEYS 必须同 slot（跨 slot
+// 服务端会报 CROSSSLOT）；*redis.Ring 下脚本只落首键分片，其余分片上的
+// KEYS 读到空值（零错误、静默半真）。跨 slot/分片时在发命令前拒绝，返回的
+// *redis.Cmd 携带 [ErrCrossSlotKeys]；同 slot/同分片（如共享非空 hash-tag
+// {app}:u1/{app}:u2）与单机/哨兵/主从照常执行。
 func (c *Client) Eval(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return c.client.Eval(ctx, script, c.convertKeys(keys), args...)
+	fullKeys, err := c.convertKeysForShardedCommand("Eval", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return c.client.Eval(ctx, script, fullKeys, args...)
 }
 
-// EvalSha 通过 SHA1 执行已缓存的 Lua 脚本。
+// EvalSha 通过 SHA1 执行已缓存的 Lua 脚本。多键键集的分片立约与 [Client.Eval] 相同。
 func (c *Client) EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return c.client.EvalSha(ctx, sha1, c.convertKeys(keys), args...)
+	fullKeys, err := c.convertKeysForShardedCommand("EvalSha", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return c.client.EvalSha(ctx, sha1, fullKeys, args...)
 }
 
-// EvalRO 执行只读 Lua 脚本。
+// EvalRO 执行只读 Lua 脚本。多键键集的分片立约与 [Client.Eval] 相同。
 func (c *Client) EvalRO(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return c.client.EvalRO(ctx, script, c.convertKeys(keys), args...)
+	fullKeys, err := c.convertKeysForShardedCommand("EvalRO", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return c.client.EvalRO(ctx, script, fullKeys, args...)
 }
 
-// EvalShaRO 通过 SHA1 执行已缓存的只读 Lua 脚本。
+// EvalShaRO 通过 SHA1 执行已缓存的只读 Lua 脚本。多键键集的分片立约与 [Client.Eval] 相同。
 func (c *Client) EvalShaRO(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return c.client.EvalShaRO(ctx, sha1, c.convertKeys(keys), args...)
+	fullKeys, err := c.convertKeysForShardedCommand("EvalShaRO", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return c.client.EvalShaRO(ctx, sha1, fullKeys, args...)
 }
 
 // ScriptExists 检查脚本是否已缓存。

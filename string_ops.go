@@ -57,15 +57,31 @@ func (c *Client) GetDel(ctx context.Context, key string) *redis.StringCmd {
 // ==================== Key 操作 ====================
 
 // Del 删除一个或多个 key。
+//
+// 多键与分片客户端的立约见 [ErrCrossSlotKeys]：*redis.ClusterClient 下多键
+// 必须同 slot、*redis.Ring 下必须同分片；违反时命令不发出，返回的
+// *redis.IntCmd 携带 [ErrCrossSlotKeys]。同 slot/同分片（共享非空 hash-tag）
+// 与单机/哨兵/主从照常执行。
 func (c *Client) Del(ctx context.Context, keys ...string) *redis.IntCmd {
 	ctx = contextx.OrBackground(ctx)
-	return c.client.Del(ctx, c.convertKeys(keys)...)
+	fullKeys, err := c.convertKeysForShardedCommand("Del", keys)
+	if err != nil {
+		return rejectedIntCmd(ctx, err)
+	}
+	return c.client.Del(ctx, fullKeys...)
 }
 
 // Exists 检查 key 是否存在。
+//
+// 多键与分片客户端的立约与 [Client.Del] 同口径（见 [ErrCrossSlotKeys]）：
+// 跨 slot/分片时命令不发出，返回的 *redis.IntCmd 携带 [ErrCrossSlotKeys]。
 func (c *Client) Exists(ctx context.Context, keys ...string) *redis.IntCmd {
 	ctx = contextx.OrBackground(ctx)
-	return c.client.Exists(ctx, c.convertKeys(keys)...)
+	fullKeys, err := c.convertKeysForShardedCommand("Exists", keys)
+	if err != nil {
+		return rejectedIntCmd(ctx, err)
+	}
+	return c.client.Exists(ctx, fullKeys...)
 }
 
 // Expire 设置 key 的过期时间。

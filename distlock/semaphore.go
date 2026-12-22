@@ -635,6 +635,10 @@ func (s *Semaphore) Release(ctx context.Context, identifier string) error {
 	if !ok {
 		return nil
 	}
+	// 发包前标记本代会话 state 进入正常释放窗口：ZREM 落地后 watchdog 的
+	// 续期会返回「槽已不在」，若不标记会误触发 onSlotLost。失败（含弃子
+	// 超时，结果未决）时恢复标记，watchdog 继续续期兜底。
+	releasingState := markStateReleasing(&s.sessions, identifier, token)
 	// WithoutCancel 先剥调用方取消（#257，取消不吞释放动作——取消/到期的
 	// ctx 会让 go-redis 在发包前返回 context.Canceled），besteffort.Do 再给
 	// 真实墙钟上界：到点返回 TimeoutError 时 ZREM 已在后台继续，之后没有
@@ -649,6 +653,7 @@ func (s *Semaphore) Release(ctx context.Context, identifier string) error {
 		return nil
 	})
 	if err != nil {
+		clearStateReleasing(releasingState)
 		return errors.Wrapf(err, "redis semaphore release failed")
 	}
 	// 脚本返回 -1：owner hash 缺失（被逐出/外部删除/已整体过期），token

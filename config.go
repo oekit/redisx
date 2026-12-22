@@ -58,8 +58,8 @@ type RedisConfig struct {
 //   - DialTimeoutSec：拨号超时秒数（0 = 缺省 3s）；
 //   - ReadTimeoutSec：单命令读超时秒数（0 = 缺省 2s）；
 //   - WriteTimeoutSec：单命令写超时秒数（0 = 缺省 2s）；
-//   - MaxRetries：网络错误重试次数（0 = go-redis 缺省 3；设 1 可关重试
-//     幂等敏感场景）。
+//   - MaxRetries：网络错误重试次数（0 = go-redis 缺省 3；负值如 -1 =
+//     禁用重试，适用于幂等敏感场景；go-redis 将任意负值归一为 0 次重试）。
 type RedisTuning struct {
 	PoolSize        int `yaml:"poolSize"`
 	MinIdleConns    int `yaml:"minIdleConns"`
@@ -91,7 +91,7 @@ func (t RedisTuning) applyTuning(o *redis.UniversalOptions) {
 	if t.WriteTimeoutSec > 0 {
 		o.WriteTimeout = time.Duration(t.WriteTimeoutSec) * time.Second
 	}
-	if t.MaxRetries > 0 {
+	if t.MaxRetries != 0 {
 		o.MaxRetries = t.MaxRetries
 	}
 }
@@ -161,7 +161,13 @@ func NewClientFromConfig(ctx context.Context, cfg RedisConfig) (*Client, error) 
 		return nil, pkgerrors.Newf("redisx: redis port %d out of range 1..65535 (config key redis.port)", cfg.Port)
 	}
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
-	client, err := NewClientFromAddr(addr, cfg.Password, cfg.DB)
+	opt := &redis.UniversalOptions{
+		Addrs:    []string{addr},
+		Password: cfg.Password,
+		DB:       cfg.DB,
+	}
+	cfg.Tuning.applyTuning(opt)
+	client, err := NewClient(opt)
 	if err != nil {
 		return nil, err
 	}

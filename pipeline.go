@@ -194,14 +194,29 @@ func (p *Pipeline) GetDel(ctx context.Context, key string) *redis.StringCmd {
 
 // ==================== Key 操作 ====================
 
-// ErrCrossSlotKeys 表示 Pipeline.Del/Exists 的多键在分片客户端
-// （*redis.ClusterClient/*redis.Ring）下被排队期拒绝（redisx#342）：实算
-// 跨 slot（Cluster，redisslot.SameSlot）或跨分片（Ring，
-// GetShardClientForKey）。错误经 fmt.Errorf %w 包装，errors.Is 判定本哨兵；
-// 文案携带操作名、键集与修法（共享非空 hash-tag / 逐键排队 /
-// cache.RedisCache.DelBatch）。被拒命令不进入管道（Len 不含、
-// Exec/ExecChecked 不执行），错误只在 Del/Exists 返回的 *redis.IntCmd 上。
+// ErrCrossSlotKeys 表示多键命令在分片客户端（*redis.ClusterClient/*redis.Ring）
+// 下被拒绝（redisx#342 起覆盖 Pipeline.Del/Exists；本轮扩展到 Client.Del/
+// Exists/Eval*/EvalSha* 与 Pipeline.Eval*/EvalSha*）：实算跨 slot（Cluster，
+// redisslot.SameSlot）或跨分片（Ring，GetShardClientForKey）。错误经
+// fmt.Errorf %w 包装，errors.Is 判定本哨兵；文案携带操作名、键集与修法（共享
+// 非空 hash-tag / 逐键调用 / cache.RedisCache.DelBatch）。Pipeline 路径被拒
+// 命令不进入管道（Len 不含、Exec/ExecChecked 不执行），错误在返回的
+// *redis.IntCmd/*redis.Cmd 上；Client 路径命令不发出，错误同样在返回 cmd 上。
 var ErrCrossSlotKeys = errors.New("redisx: pipeline Del/Exists 多键不在同一 slot/分片（分片客户端已排队期拒绝）")
+
+// rejectedIntCmd / rejectedCmd 把分片校验错误落到返回的 redis 命令上（单源）：
+// 命令不发出/不入管道，调用方读 Err()/Result() 即得 ErrCrossSlotKeys 包装。
+func rejectedIntCmd(ctx context.Context, err error) *redis.IntCmd {
+	cmd := redis.NewIntCmd(ctx)
+	cmd.SetErr(err)
+	return cmd
+}
+
+func rejectedCmd(ctx context.Context, err error) *redis.Cmd {
+	cmd := redis.NewCmd(ctx)
+	cmd.SetErr(err)
+	return cmd
+}
 
 // rejectCrossSlotKeys 是 Del/Exists 的排队期立约（redisx#342，详见
 // [Pipeline] 类型 godoc「多键命令与分片客户端」）：len<2 恒放行；分片
@@ -258,11 +273,9 @@ func rejectCrossSlotKeys(op string, raw redis.UniversalClient, keys []string) er
 // 一次往返）或改用 cache.RedisCache.DelBatch；单键调用不做校验。
 func (p *Pipeline) Del(ctx context.Context, keys ...string) *redis.IntCmd {
 	ctx = contextx.OrBackground(ctx)
-	fullKeys := p.client.convertKeys(keys)
-	if err := rejectCrossSlotKeys("Del", p.client.Client(), fullKeys); err != nil {
-		cmd := redis.NewIntCmd(ctx)
-		cmd.SetErr(err)
-		return cmd
+	fullKeys, err := p.client.convertKeysForShardedCommand("Del", keys)
+	if err != nil {
+		return rejectedIntCmd(ctx, err)
 	}
 	return p.pipe.Del(ctx, fullKeys...)
 }
@@ -277,11 +290,9 @@ func (p *Pipeline) Del(ctx context.Context, keys ...string) *redis.IntCmd {
 // 不做校验。
 func (p *Pipeline) Exists(ctx context.Context, keys ...string) *redis.IntCmd {
 	ctx = contextx.OrBackground(ctx)
-	fullKeys := p.client.convertKeys(keys)
-	if err := rejectCrossSlotKeys("Exists", p.client.Client(), fullKeys); err != nil {
-		cmd := redis.NewIntCmd(ctx)
-		cmd.SetErr(err)
-		return cmd
+	fullKeys, err := p.client.convertKeysForShardedCommand("Exists", keys)
+	if err != nil {
+		return rejectedIntCmd(ctx, err)
 	}
 	return p.pipe.Exists(ctx, fullKeys...)
 }
@@ -448,28 +459,46 @@ func (p *Pipeline) ZCard(ctx context.Context, key string) *redis.IntCmd {
 // *redis.ClusterClient 下脚本按首键路由，KEYS 必须同 slot（跨 slot 服务端
 // 在 Exec 期报 CROSSSLOT）；*redis.Ring 下脚本同样只落首键分片——**其余
 // 分片上的 KEYS 读到的是空值（零错误）**，脚本拿到半真数据静默出错。跨
-// slot/分片的键集请共享非空 hash-tag（如 {app}:u1/{app}:u2）。
+// slot/分片的键集在**排队期**直接拒绝：返回的 *redis.Cmd 携带
+// [ErrCrossSlotKeys]，命令不进入管道（Len 不含、Exec 不执行）。同 slot/同
+// 分片（如共享非空 hash-tag {app}:u1/{app}:u2）照常放行。
 func (p *Pipeline) Eval(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return p.pipe.Eval(ctx, script, p.client.convertKeys(keys), args...)
+	fullKeys, err := p.client.convertKeysForShardedCommand("Eval", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return p.pipe.Eval(ctx, script, fullKeys, args...)
 }
 
 // EvalSha 通过 SHA1 执行已缓存的 Lua 脚本。多键键集的分片立约与 [Pipeline.Eval] 相同。
 func (p *Pipeline) EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return p.pipe.EvalSha(ctx, sha1, p.client.convertKeys(keys), args...)
+	fullKeys, err := p.client.convertKeysForShardedCommand("EvalSha", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return p.pipe.EvalSha(ctx, sha1, fullKeys, args...)
 }
 
 // EvalRO 执行只读 Lua 脚本。多键键集的分片立约与 [Pipeline.Eval] 相同。
 func (p *Pipeline) EvalRO(ctx context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return p.pipe.EvalRO(ctx, script, p.client.convertKeys(keys), args...)
+	fullKeys, err := p.client.convertKeysForShardedCommand("EvalRO", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return p.pipe.EvalRO(ctx, script, fullKeys, args...)
 }
 
 // EvalShaRO 通过 SHA1 执行已缓存的只读 Lua 脚本。多键键集的分片立约与 [Pipeline.Eval] 相同。
 func (p *Pipeline) EvalShaRO(ctx context.Context, sha1 string, keys []string, args ...any) *redis.Cmd {
 	ctx = contextx.OrBackground(ctx)
-	return p.pipe.EvalShaRO(ctx, sha1, p.client.convertKeys(keys), args...)
+	fullKeys, err := p.client.convertKeysForShardedCommand("EvalShaRO", keys)
+	if err != nil {
+		return rejectedCmd(ctx, err)
+	}
+	return p.pipe.EvalShaRO(ctx, sha1, fullKeys, args...)
 }
 
 // ==================== Pub/Sub ====================

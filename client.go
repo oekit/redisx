@@ -188,3 +188,14 @@ func (c *Client) convertKeys(keys []string) []string {
 	}
 	return result
 }
+
+// convertKeysForShardedCommand 转换 key 前缀并做分片客户端多键校验（单源）：
+// Client 与 Pipeline 的 Del/Exists/Eval*/EvalSha* 全部经此进入，跨 slot/分片
+// 返回包装 [ErrCrossSlotKeys] 的错误（单机/哨兵/主从恒放行，行为零改动）。
+func (c *Client) convertKeysForShardedCommand(op string, keys []string) ([]string, error) {
+	fullKeys := c.convertKeys(keys)
+	if err := rejectCrossSlotKeys(op, c.client, fullKeys); err != nil {
+		return nil, err
+	}
+	return fullKeys, nil
+}
