@@ -1,3 +1,8 @@
+## [v0.25.0] — 2026-12-22
+
+- BREAKING(cache): 删除 #258 旧版 JSON "null" 升级兼容路径（isLegacyJSONNull/defaultJSON）——内置 JSON 解码回归标准 json.Unmarshal 语义
+BREAKING(distlock): WithPrefix("") 统一为无前缀（不再生成 ":key" 历史怪癖）
+
 ## [v0.24.0] — 2026-12-20
 
 - feat: RedisConfig 调优面 Tuning——三模式统一连接池/超时配置，yaml 可调（#392）
