@@ -47,7 +47,7 @@ packages:
   - pkg: kv
     level: Experimental
     since: v0.21.0
-    reason: 后端中立 KV 门面子包（redisx#377）：Store 接口（GetString/SetString/Del/HGetString/HSet/HDel/Expire 七操作，(value,found,err) 三态与根包 GetString/HGetString 同型）+ 双后端——NewLocalStore 进程内 TTL map（LRU 上限 + 后台清扫 + 时钟注入，单机零 Redis）、NewRedisStore 委托根包三态助手；契约测试双后端同跑钉语义对齐（WRONGTYPE 互斥、惰性过期 DEL 计 0、EXPIRE 重置/非正 TTL 立即删）。按本清单口径实测消费方 0 个仓 0 个 import 文件——零生产下游按口径默认 Experimental，升级风险自负；自落地无 breaking，since 记首次落地发布版 v0.21.0。
+    reason: 后端中立 KV 门面子包（redisx#377）：Store 接口（GetString/SetString/Del/HGetString/HSet/HDel/Expire 七操作，(value,found,err) 三态与根包 GetString/HGetString 同型）+ 双后端——NewLocalStore 进程内 TTL map（LRU 上限 + 后台清扫 + 时钟注入，单机零 Redis）、NewRedisStore 委托根包三态助手；契约测试双后端同跑钉语义对齐（WRONGTYPE 互斥、惰性过期 DEL 计 0、EXPIRE 重置/非正 TTL 立即删）。按本清单口径实测消费方 0 个仓 0 个 import 文件——零生产下游按口径默认 Experimental，升级风险自负；自落地无 breaking，since 记首次落地发布版 v0.21.0。v0.26.0 行为面收敛（非 breaking）：WRONGTYPE 判定改用 go-redis redis.HasErrorPrefix（errors.As 认 redis.Error，支持 %w 包装与 KVRocks ERR 前缀）。
   - pkg: ratelimit
     level: Experimental
     since: v0.16.0

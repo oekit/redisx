@@ -7,7 +7,9 @@
 //
 // 类型冲突归一：go-redis 的 WRONGTYPE 错误在边界处归一为
 // pkgkv.ErrWrongType（errors.Is 跨后端一致——本地后端原生返回该哨兵，
-// 本适配器把 redis 形态翻译过来），其余错误原样透传。
+// 本适配器把 redis 形态翻译过来），其余错误原样透传。判定走 go-redis
+// 类型化助手 redis.HasErrorPrefix（errors.As 认 redis.Error，支持 %w 包装，
+// 并容忍 KVRocks 的 "ERR " 前缀），不再对 err.Error() 做裸字符串前缀匹配。
 //
 // 用法（单机/分布式按部署形态二选一，业务代码零改动）：
 //
@@ -27,11 +29,11 @@ package kv
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	pkgkv "github.com/oekit/pkg/kv"
 	"github.com/oekit/redisx"
+	"github.com/redis/go-redis/v9"
 )
 
 // RedisStore 是 [pkgkv.Store] 的 Redis 后端。用 [NewRedisStore] 构造。
@@ -51,10 +53,20 @@ func NewRedisStore(cli *redisx.Client) (*RedisStore, error) {
 	return &RedisStore{cli: cli}, nil
 }
 
+// isWrongType 报告 err 是否为 Redis 服务端 WRONGTYPE 回复。
+//
+// 单源走 go-redis 的 redis.HasErrorPrefix：先 errors.As 命中 redis.Error
+// 接口（%w 包装链透明），再比对前缀（并剥掉 KVRocks 追加的 "ERR "）——
+// 比裸 strings.HasPrefix(err.Error(), "WRONGTYPE") 更稳：包装错误的外层
+// 文案不会导致漏判，非 Redis 类型的普通错误也不会因文案巧合被误判。
+func isWrongType(err error) bool {
+	return redis.HasErrorPrefix(err, "WRONGTYPE")
+}
+
 // wrapTypeErr 把 redis 的 WRONGTYPE 归一为 pkgkv.ErrWrongType（契约哨兵
 // 跨后端一致），其余错误原样返回。
 func wrapTypeErr(err error) error {
-	if err != nil && strings.HasPrefix(err.Error(), "WRONGTYPE") {
+	if isWrongType(err) {
 		return pkgkv.ErrWrongType
 	}
 	return err
