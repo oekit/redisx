@@ -26,6 +26,15 @@ type lockState struct {
 	// （closeDrained 跳过）。
 	drained   chan struct{}
 	drainOnce sync.Once
+
+	// mu 守护 releasing/stopped 状态标记（与心跳 goroutine 的退出判定
+	// 配对）：releasing 表示本代 Unlock/Release 已发包、正处于正常释放
+	// 窗口（失败时恢复）；stopped 表示状态已停止/摘除（终态）。心跳在
+	// cleanup/回调前同时确认仍在册、未 stopped、未 releasing，避免正常
+	// Unlock/Release 窗口误触发 onLockLost/onSlotLost。
+	mu        sync.Mutex
+	releasing bool
+	stopped   bool
 }
 
 // renewWatchdog 是自动续期 watchdog 状态机的**包内单源**（#159）：RedisLocker
@@ -59,9 +68,10 @@ type renewWatchdog struct {
 	// 类型从状态表 CompareAndDelete 本次 state（#257）。此前清理只发生在
 	// Unlock/Release 路径：Redis 故障/逐出后 watchdog 自行退出，sync.Map
 	// 条目永久残留——高基数锁键下形成无界泄漏。CompareAndDelete 以指针
-	// 身份校验，窗口期新持有者换入的 state 不会被误删。可为 nil（单测
-	// 直接构造 watchdog 时）。
-	cleanup func()
+	// 身份校验，窗口期新持有者换入的 state 不会被误删；返回是否真的摘除
+	// 了本 state（false = 已被 stop/替换/移除 ⇒ 不得再触发丢失回调）。
+	// 可为 nil（单测直接构造 watchdog 时）。
+	cleanup func() bool
 	// ticks 与 lifetime 是测试注入的驱动源（nil 时分别使用真实
 	// time.Ticker / time.Timer）：单测可手动发一个 tick 或关闭 lifetime
 	// 通道，精确控制「第几次续期」「安全网到点」的时序，不依赖墙钟。
@@ -97,7 +107,7 @@ func newRenewWatchdog(m *sync.Map, mapKey, ownerID string) *renewWatchdog {
 		// 身份校验清理（#257）：只删「本 state 仍是 map 当前值」的条目。
 		// 若窗口期内新持有者已换入新 state（Acquire 成功/幂等刷新），
 		// CompareAndDelete 返回 false 原样保留，不会误杀新续期。
-		cleanup: func() { m.CompareAndDelete(mapKey, st) },
+		cleanup: func() bool { return m.CompareAndDelete(mapKey, st) },
 	}
 }
 
@@ -148,8 +158,19 @@ func (w *renewWatchdog) startAutoRenew() {
 			case <-lifetimeC:
 				// 达到最大续期生命周期：放弃续期，锁/槽在 TTL/slotTTL 后自然
 				// 过期回收。这是忘记 Unlock/Release 时的安全网（默认 10×ttl）。
-				w.cleanupState()
-				w.onGaveUp(w.maxLifetime)
+				//
+				// 退出前先 claimExit：state 已 stopped/被新持有者替换时清理
+				// 失败，不得触发 onGaveUp（旧续期误报新持有者的锁丢失）；
+				// 正常 Unlock/Release 窗口（releasing 已标记）同样不回调，
+				// 仅静默清掉本代状态后退出（安全网语义不变）。
+				claimed, releasing := w.claimExit()
+				if claimed {
+					w.onGaveUp(w.maxLifetime)
+					return
+				}
+				if releasing {
+					w.discardStateLocked()
+				}
 				return
 			case <-tickC:
 				ok, err := w.renew(renewCtx)
@@ -160,12 +181,19 @@ func (w *renewWatchdog) startAutoRenew() {
 					continue
 				}
 				if !ok {
-					// 锁/槽已丢失（易主/过期回收/被接管）：显式告警后退出。
-					// 继续续期会与新持有者并发（静默脑裂形态）。
-					// 退出前 CompareAndDelete 清理状态表（#257），否则该条目
-					// 只能等 Unlock/Release 清理——而丢锁场景通常不会再有
-					// 一次成功的 Unlock ⇒ 永久残留。
-					w.cleanupState()
+					// 锁/槽已丢失（易主/过期回收/被接管）或正处于正常释放
+					// 窗口：先 claimExit 原子确认本 state 仍在册、未 stopped、
+					// 未 releasing。正常 Unlock/Release 已发包（releasing=true）
+					// 时续期失败是预期中间态——保持存活等待释放方停止或失败
+					// 恢复，绝不误触发 onLost/onLockLost；state 已被 stop/替换
+					// 时清理失败，同样静默退出。
+					claimed, releasing := w.claimExit()
+					if releasing {
+						continue
+					}
+					if !claimed {
+						return
+					}
 					w.onLost()
 					return
 				}
@@ -174,12 +202,53 @@ func (w *renewWatchdog) startAutoRenew() {
 	})
 }
 
-// cleanupState 调用所属类型的身份校验清理（#257）；未注入时 no-op（单测
-// 直接构造 renewWatchdog 的既有形态不需要状态表）。
-func (w *renewWatchdog) cleanupState() {
-	if w.cleanup != nil {
-		w.cleanup()
+// claimExit 在 watchdog 退出（丢锁/放弃续期）前原子确认本 state 仍是活动
+// 持有者：未 stopped、未 releasing、且 CompareAndDelete 仍能摘除本 state
+// 指针（未被新持有者替换/已被正常释放摘除）。返回 (claimed, releasing)：
+//   - claimed=true：已摘除本 state（cleanup 未注入时视为成功），允许回调；
+//   - releasing=true：本代正处于正常 Unlock/Release 窗口，本次不得回调；
+//   - 两者 false：state 已 stopped/被替换/不在册，静默退出。
+func (w *renewWatchdog) claimExit() (claimed, releasing bool) {
+	st := w.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.stopped {
+		return false, false
 	}
+	if st.releasing {
+		return false, true
+	}
+	if w.cleanup != nil && !w.cleanup() {
+		return false, false
+	}
+	st.stopped = true
+	return true, false
+}
+
+// discardStateLocked 在安全网到点且本代处于 releasing 窗口时静默摘除状态
+// （不触发回调、不误删替换后的新 state）：正常 Unlock/Release 若成功会自行
+// stop（幂等），若通信失败本代 watchdog 已到最大生命周期不再续期。
+func (w *renewWatchdog) discardStateLocked() {
+	st := w.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.stopped {
+		return
+	}
+	if w.cleanup != nil {
+		_ = w.cleanup()
+	}
+	st.stopped = true
+}
+
+// cleanupState 调用所属类型的身份校验清理（#257）；返回是否真的摘除了本
+// state（未注入 cleanup 的单测构造视为成功）。清理/回调前复核 state 状态
+// 由 claimExit 统一承担。
+func (w *renewWatchdog) cleanupState() bool { //nolint:unparam // 返回是否摘除成功，测试断言使用
+	if w.cleanup == nil {
+		return true
+	}
+	return w.cleanup()
 }
 
 // closeDrained 关闭退出确认通道（nil 安全，drainOnce 幂等）：由续期
@@ -195,11 +264,45 @@ func closeDrained(st *lockState) {
 // 关闭 stopChan，goroutine 的两个退出通道同时就绪。
 func stopState(st *lockState) {
 	st.once.Do(func() {
+		st.mu.Lock()
+		st.stopped = true
+		st.mu.Unlock()
 		if st.cancel != nil {
 			st.cancel()
 		}
 		close(st.stopChan)
 	})
+}
+
+// markStateReleasing 在 Unlock/Release 发包前标记本代 state 进入正常释放
+// 窗口：watchdog 续期失败/安全网到点时先看到 releasing，不触发丢失回调。
+// 仅当 state 仍在册且 ownerID 匹配时标记；返回被标记的 state（无状态或已
+// stopped 返回 nil）。发送失败时调用 clearStateReleasing 恢复。
+func markStateReleasing(m *sync.Map, mapKey, ownerID string) *lockState {
+	st := loadOwnedState(m, mapKey, ownerID)
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.stopped {
+		return nil
+	}
+	st.releasing = true
+	return st
+}
+
+// clearStateReleasing 在 Unlock/Release 发包失败后恢复 releasing 标记：
+// watchdog 继续充当续期兜底（锁/槽可能仍在）。已 stopped 的 state 不复位。
+func clearStateReleasing(st *lockState) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	if !st.stopped {
+		st.releasing = false
+	}
+	st.mu.Unlock()
 }
 
 // loadOwnedState 取出 mapKey 当前状态并校验归属：只有 ownerID 与调用方一致
@@ -225,9 +328,17 @@ func loadOwnedState(m *sync.Map, mapKey, ownerID string) *lockState {
 // （CompareAndDelete 以指针身份命中）才停止它并返回 true。窗口期新状态已
 // 换入时返回 false——新续期原样保留，旧状态也不会被回填。
 func deleteAndStopState(m *sync.Map, mapKey string, st *lockState) bool {
-	if !m.CompareAndDelete(mapKey, st) {
+	st.mu.Lock()
+	if st.stopped {
+		st.mu.Unlock()
 		return false
 	}
+	if !m.CompareAndDelete(mapKey, st) {
+		st.mu.Unlock()
+		return false
+	}
+	st.stopped = true
+	st.mu.Unlock()
 	stopState(st)
 	return true
 }

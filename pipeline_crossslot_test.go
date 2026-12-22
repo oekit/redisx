@@ -241,3 +241,179 @@ func TestPipeline_Del_RingClosed_UnderlyingErrorReachable(t *testing.T) {
 		t.Fatalf("底层关停错误应经 %%w 穿透进文本，got %v", err)
 	}
 }
+
+// TestClient_Del_Exists_CrossSlotContract 回归：多键保护此前只覆盖
+// Pipeline.Del/Exists，Client 单发多键（Del/Exists）在分片客户端上漏校验。
+// 修复后与 Pipeline 同口径：跨 slot/分片时命令不发出，返回 cmd 携带
+// ErrCrossSlotKeys；单机/同 tag 放行。
+func TestClient_Del_Exists_CrossSlotContract(t *testing.T) {
+	clusterClient, ringClient, _, _, _ := newFakeShardedClients(t)
+	ctx := context.Background()
+
+	// Cluster：跨 slot 在发命令前拒绝（不拨号）
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"Del", func() error { return clusterClient.Del(ctx, "{app}:u1", "{other}:u2").Err() }},
+		{"Exists", func() error { return clusterClient.Exists(ctx, "{app}:u1", "{other}:u2").Err() }},
+	} {
+		if err := tc.call(); !errors.Is(err, ErrCrossSlotKeys) {
+			t.Fatalf("Cluster 跨 slot Client.%s 应返回 ErrCrossSlotKeys，got %v", tc.name, err)
+		}
+	}
+	// 同 slot：同一 hash-tag 必须放行（不经网络校验层）
+	if err := rejectCrossSlotKeys("Del", clusterClient.Client(), []string{"{app}:u1", "{app}:u2"}); err != nil {
+		t.Fatalf("Cluster 同 hash-tag 多键不得被拒: %v", err)
+	}
+	if err := rejectCrossSlotKeys("Exists", clusterClient.Client(), []string{"{app}:u1", "{app}:u2"}); err != nil {
+		t.Fatalf("Cluster 同 hash-tag 多键不得被拒: %v", err)
+	}
+
+	// Ring：跨分片拒绝
+	keyA, keyB := findCrossShardPair(t, ringClient)
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"Del", func() error { return ringClient.Del(ctx, keyA, keyB).Err() }},
+		{"Exists", func() error { return ringClient.Exists(ctx, keyA, keyB).Err() }},
+	} {
+		if err := tc.call(); !errors.Is(err, ErrCrossSlotKeys) {
+			t.Fatalf("Ring 跨分片 Client.%s 应返回 ErrCrossSlotKeys，got %v", tc.name, err)
+		}
+	}
+
+	// Ring：同分片（共享 hash-tag）端到端放行并真实执行
+	tagged1, tagged2 := "{clientdel}:u1", "{clientdel}:u2"
+	if err := ringClient.Set(ctx, tagged1, "v1", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ringClient.Set(ctx, tagged2, "v2", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ringClient.Exists(ctx, tagged1, tagged2).Result(); err != nil || n != 2 {
+		t.Fatalf("Ring 同分片 Client.Exists = %d, %v, want 2", n, err)
+	}
+	if n, err := ringClient.Del(ctx, tagged1, tagged2).Result(); err != nil || n != 2 {
+		t.Fatalf("Ring 同分片 Client.Del = %d, %v, want 2", n, err)
+	}
+}
+
+// TestClient_Eval_CrossSlotContract 回归：Client.Eval/EvalSha/EvalRO/EvalShaRO
+// 分片多键校验（此前直接透传，Ring 下其余分片读到空值且零错误）。
+func TestClient_Eval_CrossSlotContract(t *testing.T) {
+	clusterClient, ringClient, _, _, _ := newFakeShardedClients(t)
+	ctx := context.Background()
+	cross := []string{"{app}:u1", "{other}:u2"}
+	script := "return 1"
+
+	calls := []struct {
+		name string
+		call func() error
+	}{
+		{"Eval", func() error { return clusterClient.Eval(ctx, script, cross).Err() }},
+		{"EvalSha", func() error { return clusterClient.EvalSha(ctx, "sha", cross).Err() }},
+		{"EvalRO", func() error { return clusterClient.EvalRO(ctx, script, cross).Err() }},
+		{"EvalShaRO", func() error { return clusterClient.EvalShaRO(ctx, "sha", cross).Err() }},
+	}
+	for _, tc := range calls {
+		if err := tc.call(); !errors.Is(err, ErrCrossSlotKeys) {
+			t.Fatalf("Cluster 跨 slot Client.%s 应返回 ErrCrossSlotKeys，got %v", tc.name, err)
+		}
+	}
+
+	// Ring 跨分片同样拒绝
+	keyA, keyB := findCrossShardPair(t, ringClient)
+	if err := ringClient.Eval(ctx, script, []string{keyA, keyB}).Err(); !errors.Is(err, ErrCrossSlotKeys) {
+		t.Fatalf("Ring 跨分片 Client.Eval 应返回 ErrCrossSlotKeys，got %v", err)
+	}
+
+	// Ring 同分片（共享 hash-tag）：端到端放行，脚本真实执行
+	got, err := ringClient.Eval(ctx, "return KEYS[1]", []string{"{clienteval}:u1", "{clienteval}:u2"}).Result()
+	if err != nil {
+		t.Fatalf("Ring 同分片 Client.Eval 应放行: %v", err)
+	}
+	if got != "{clienteval}:u1" {
+		t.Fatalf("Client.Eval result = %v, want {clienteval}:u1", got)
+	}
+}
+
+// TestPipeline_Eval_CrossSlotContract 回归：Pipeline.Eval/EvalSha/EvalRO/
+// EvalShaRO 的分片多键校验（排队期拒绝、命令不入管道、同 slot 放行）。
+func TestPipeline_Eval_CrossSlotContract(t *testing.T) {
+	clusterClient, ringClient, _, _, _ := newFakeShardedClients(t)
+	ctx := context.Background()
+	cross := []string{"{app}:u1", "{other}:u2"}
+	same := []string{"{app}:u1", "{app}:u2"}
+	script := "return 1"
+
+	for _, tc := range []struct {
+		name string
+		call func(p *Pipeline) *redis.Cmd
+	}{
+		{"Eval", func(p *Pipeline) *redis.Cmd { return p.Eval(ctx, script, cross) }},
+		{"EvalSha", func(p *Pipeline) *redis.Cmd { return p.EvalSha(ctx, "sha", cross) }},
+		{"EvalRO", func(p *Pipeline) *redis.Cmd { return p.EvalRO(ctx, script, cross) }},
+		{"EvalShaRO", func(p *Pipeline) *redis.Cmd { return p.EvalShaRO(ctx, "sha", cross) }},
+	} {
+		p := clusterClient.Pipeline()
+		cmd := tc.call(p)
+		if !errors.Is(cmd.Err(), ErrCrossSlotKeys) {
+			t.Fatalf("Pipeline.%s 跨 slot 应在排队期携带 ErrCrossSlotKeys，got %v", tc.name, cmd.Err())
+		}
+		if p.Len() != 0 {
+			t.Fatalf("Pipeline.%s 被拒命令不得进入管道，Len = %d", tc.name, p.Len())
+		}
+	}
+
+	// 同 hash-tag 多键放行（排队期无拒绝信号）
+	p := clusterClient.Pipeline()
+	if cmd := p.Eval(ctx, script, same); cmd.Err() != nil {
+		t.Fatalf("同 slot Pipeline.Eval 不得被拒: %v", cmd.Err())
+	}
+	if cmd := p.EvalSha(ctx, "sha", same); cmd.Err() != nil {
+		t.Fatalf("同 slot Pipeline.EvalSha 不得被拒: %v", cmd.Err())
+	}
+	if p.Len() != 2 {
+		t.Fatalf("同 slot 多键应进入管道，Len = %d", p.Len())
+	}
+
+	// Ring 跨分片拒绝
+	keyA, keyB := findCrossShardPair(t, ringClient)
+	p2 := ringClient.Pipeline()
+	if cmd := p2.Eval(ctx, script, []string{keyA, keyB}); !errors.Is(cmd.Err(), ErrCrossSlotKeys) {
+		t.Fatalf("Ring 跨分片 Pipeline.Eval 应排队期携带 ErrCrossSlotKeys，got %v", cmd.Err())
+	}
+	if p2.Len() != 0 {
+		t.Fatalf("Ring 被拒命令不得进入管道，Len = %d", p2.Len())
+	}
+}
+
+// findCrossShardPair 用 Ring 自身路由函数找一对落到不同分片的键。
+func findCrossShardPair(t *testing.T, ringClient *Client) (string, string) {
+	t.Helper()
+	ring, ok := ringClient.Client().(*redis.Ring)
+	if !ok {
+		t.Fatalf("expected *redis.Ring, got %T", ringClient.Client())
+	}
+	var keyA, keyB string
+	shards := map[string]*redis.Client{}
+	for i := 0; i < 64 && keyB == ""; i++ {
+		key := fmt.Sprintf("p342:probe:%d", i)
+		shard, err := ring.GetShardClientForKey(key)
+		if err != nil {
+			t.Fatalf("GetShardClientForKey(%q): %v", key, err)
+		}
+		shards[key] = shard
+		if keyA == "" {
+			keyA = key
+		} else if shard != shards[keyA] {
+			keyB = key
+		}
+	}
+	if keyB == "" {
+		t.Fatal("找不到跨分片键对（探测前提破坏）")
+	}
+	return keyA, keyB
+}

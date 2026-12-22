@@ -391,9 +391,14 @@ func (l *RedisLocker) Unlock(ctx context.Context, key string, ownerID string) er
 	// （打不断在途 socket 读），CTE=true 则恰在弃子到点把「后台继续」的
 	// DEL 取消、孤儿锁窗口回归——本层无 deadline 后 CTE 配置两态下语义
 	// 一致。需要墙钟上界的直接调用方请走 ReleaseUncancelable（WithLock 即是）。
+	// 发包前标记本代 state 进入正常释放窗口：删锁（网络）期间 watchdog
+	// 的续期会返回「锁已不在」，若不标记会误触发 onLockLost。通信失败
+	// 时恢复标记（watchdog 继续续期兜底）。
+	releasingState := markStateReleasing(&l.locks, key, ownerID)
 	uctx := context.WithoutCancel(ctx)
 	result, err := unlockScript.Run(uctx, l.client, []string{l.lockKey(key)}, ownerID).Int()
 	if err != nil {
+		clearStateReleasing(releasingState)
 		// 通信故障：锁可能仍在，watchdog 不停（继续续期兜底），状态原样保留。
 		werr := pkgerrors.Wrapf(err, "redis unlock failed")
 		if l.onUnlock != nil {
