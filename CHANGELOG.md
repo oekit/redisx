@@ -1,3 +1,9 @@
+## [v0.27.0] — 2026-12-23
+
+- fix: single 模式应用 Tuning（UniversalOptions + applyTuning）；MaxRetries=-1 真正禁用重试
+BREAKING: 分片客户端 Client/Pipeline 的 Del/Exists/Eval* 跨 slot 统一返回 ErrCrossSlotKeys
+fix(distlock): watchdog 在正常 Unlock/Release 窗口不再误触发 onLockLost/onSlotLost，onGaveUp 复核身份
+
 ## [v0.26.0] — 2026-12-22
 
 - fix(kv): WRONGTYPE 判定改用 go-redis redis.HasErrorPrefix（errors.As 认 redis.Error、支持 %w 包装与 KVRocks ERR 前缀），不再裸字符串前缀匹配
