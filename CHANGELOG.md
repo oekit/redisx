@@ -1,3 +1,7 @@
+## [v0.26.0] — 2026-12-22
+
+- fix(kv): WRONGTYPE 判定改用 go-redis redis.HasErrorPrefix（errors.As 认 redis.Error、支持 %w 包装与 KVRocks ERR 前缀），不再裸字符串前缀匹配
+
 ## [v0.25.0] — 2026-12-22
 
 - BREAKING(cache): 删除 #258 旧版 JSON "null" 升级兼容路径（isLegacyJSONNull/defaultJSON）——内置 JSON 解码回归标准 json.Unmarshal 语义
