@@ -236,7 +236,7 @@ func (w *renewWatchdog) discardStateLocked() {
 		return
 	}
 	if w.cleanup != nil {
-		_ = w.cleanup()
+		w.cleanup()
 	}
 	st.stopped = true
 }
