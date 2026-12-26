@@ -174,6 +174,78 @@ func TestReplicaPicker(t *testing.T) {
 	wg.Wait()
 }
 
+// TestReplicaPicker_NilReplicaRejected 回归（#418）：replicas 含 nil 元素
+// 必须构造期 fail-fast——此前直接放行，Next 返回 nil 击穿「恒非 nil」承诺。
+func TestReplicaPicker_NilReplicaRejected(t *testing.T) {
+	master := &Client{}
+	r1 := &Client{}
+	for _, replicas := range [][]*Client{
+		{nil},
+		{r1, nil},
+		{nil, r1},
+	} {
+		p, err := NewReplicaPicker(master, replicas)
+		if err == nil {
+			t.Fatalf("NewReplicaPicker(master, %v) = %v, want error（nil 从库须构造期拒绝）", replicas, p)
+		}
+		if p != nil {
+			t.Errorf("NewReplicaPicker on invalid replicas returned non-nil picker: %v", p)
+		}
+	}
+	// master 为 nil 时同样不能接受含 nil 的从库组（否则 Next 恒返回 nil）。
+	if _, err := NewReplicaPicker(nil, []*Client{nil}); err == nil {
+		t.Fatal("NewReplicaPicker(nil, []*Client{nil}) should return error")
+	}
+}
+
+// TestReplicaPicker_CopiesReplicasSnapshot 回归（#418）：构造后调用方改写
+// 原 replicas 切片不得影响 picker（独立快照；-race 下并发改原切片不产生
+// 数据竞争）。轮询顺序在快照上保持不变。
+func TestReplicaPicker_CopiesReplicasSnapshot(t *testing.T) {
+	master := &Client{}
+	r1, r2, r3 := &Client{}, &Client{}, &Client{}
+	orig := make([]*Client, 2, 3)
+	orig[0], orig[1] = r1, r2
+	p, err := NewReplicaPicker(master, orig)
+	if err != nil {
+		t.Fatalf("NewReplicaPicker: %v", err)
+	}
+	// 调用方改写原切片（覆盖 + 追加越界）。
+	orig[0] = r3
+	_ = append(orig, r3)
+
+	// 并发场景：一边反复改写原切片，一边并发 Next——若无快照拷贝，-race 必报。
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				orig[0] = r3
+				orig[1] = r3
+			}
+		}
+	}()
+	// 轮询顺序/对象仍来自构造时快照（r1, r2 交替），不会被改穿成 r3。
+	for i := 0; i < 100; i++ {
+		want := r1
+		if i%2 == 1 {
+			want = r2
+		}
+		if got := p.Next(); got != want {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("第 %d 次 Next = %v, want %v（原切片改写不得影响 picker）", i+1, got, want)
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
 func mustPort(t *testing.T, mr *miniredis.Miniredis) int {
 	t.Helper()
 	p, err := strconv.Atoi(strings.TrimPrefix(mr.Addr(), "127.0.0.1:"))

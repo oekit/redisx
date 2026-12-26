@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -134,11 +135,21 @@ type ReplicaPicker struct {
 
 // NewReplicaPicker 构造读选择器。replicas 为空时 Next 恒返回 master
 // （单主降级）；两者皆空构造期拒绝。
+//
+// 从库切片构造期校验与快照（#418）：任一元素为 nil 时构造期显式报错
+// （Next 的「恒非 nil」承诺不能靠调用方不传 nil 维持）；合法切片经
+// slices.Clone 拿独立只读快照，调用方后续改写原切片不影响选择器，也不与
+// 并发 Next 构成数据竞争。
 func NewReplicaPicker(master *Client, replicas []*Client) (*ReplicaPicker, error) {
 	if master == nil && len(replicas) == 0 {
 		return nil, pkgerrors.New("redisx: replica picker requires a master or at least one replica")
 	}
-	return &ReplicaPicker{master: master, replicas: replicas}, nil
+	for i, r := range replicas {
+		if r == nil {
+			return nil, pkgerrors.Newf("redisx: replica picker rejects nil replica at index %d", i)
+		}
+	}
+	return &ReplicaPicker{master: master, replicas: slices.Clone(replicas)}, nil
 }
 
 // Next 返回本轮读请求应使用的客户端：轮询从库；从库组为空回落主库。
