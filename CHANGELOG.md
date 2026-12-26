@@ -1,3 +1,9 @@
+## [v0.27.2] — 2026-12-26
+
+- ReplicaPicker 拒绝 nil 从库并拷贝快照；doc.go 前缀矩阵订正；README/api-lifecycle 描述更新（#418 #419 #420）
+
+关联问题单：redisx#418、redisx#419、redisx#420。
+
 ## [v0.27.1] — 2026-12-23
 
 - fix(distlock): discardStateLocked 直接调用 cleanup（code_pattern R2 收口）
