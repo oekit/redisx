@@ -55,7 +55,7 @@
 //	Pipeline              同根包               "prefix:key"                Raw() 显式绕过前缀
 //	BloomFilter           同根包               同根包                      同根包
 //	cache.RedisCache      cfg.Prefix          Prefix + key（**裸拼**）    key 原样（分隔符自带）
-//	distlock.Locker       WithPrefix          "prefix:key"                空串 → ":key"（保留冒号）
+//	distlock.Locker       WithPrefix          "prefix:key"                空串 → key 原样（无前缀）
 //	distlock.Lockout      config.KeyPrefix    "{prefix+key}"（+ ":lock"/":seq"） 空 → 缺省 "lockout:"
 //	distlock.Semaphore    无（key 为完整键）   key 原样                    无命名空间
 //	ratelimit.PeriodLimit keyPrefix           "prefix:key"                空 → key 原样

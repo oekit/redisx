@@ -70,7 +70,7 @@ GETDEL 等 6.2+ 命令；v0.16.x 及更早的 `<6.2` Lua 回退（`GetDelCompat`
 | `cache` | [pkg](https://github.com/oekit/pkg) 缓存接口（`pkg/cache`）的 Redis 后端实现（原 `redis/` 子包；行为契约由 pkg 的 [cachetest](https://github.com/oekit/pkg/tree/main/cache/cachetest) 套件机器验证） |
 | `distlock` | 分布式锁（TryLock/Lock + 可选自动续期 WithAutoRenew，TryLock 与 Lock 对称；手动续期 `Renew` Lua CAS；无 Redis 优雅降级）+ 分布式信号量 `Semaphore`（ZSET 槽位 + slotTTL 过期自愈，跨实例共享并发上限，崩溃持有者槽位自动回收）+ 分布式防爆破锁 `Lockout`（v0.9.0，redisx#6：滑窗失败计数达阈值 → 锁定 Penalty 时长——**惩罚只按首次触发计算不延长**（SET PX NX）→ 成功 Reset 清零；Fail/Check(剩余时长)/Reset 全 Lua 原子，窗口 ZSET PEXPIRE 空闲消亡；与 concurrency/ratelimit.Lockout 成对——多实例共享计数防「失败打散绕过进程内锁」） |
 | `ratelimit` | 分布式限流——固定窗口 + 令牌桶（Lua 三态 + 故障本地兜底，存储抽象收 go-redis v9 的 `redis.Scripter` 接口） |
-| `kv` | 后端中立 KV 门面（redisx#377）：`Store` 接口七操作（string/hash 读写删 + Expire，`(value, found, err)` 三态与根包 GetString/HGetString 同型）——`NewLocalStore` 进程内 TTL map（LRU 上限 + 后台清扫 + 时钟注入）单机零 Redis、`NewRedisStore` 委托根包助手；契约测试双后端同跑钉语义对齐（WRONGTYPE 互斥 / 惰性过期 DEL 计 0 / EXPIRE 重置与立即删） |
+| `kv` | [pkg](https://github.com/oekit/pkg) 中立 KV 契约（`pkg/kv`：`Store` 接口七操作 + `NewLocalStore` 进程内 TTL map 单机零 Redis + 契约套件）的 **Redis 后端适配器**（v0.22.0 起 redisx#384，对齐 `cache` 先例）：`redisx/kv` 仅提供 `RedisStore`/`NewRedisStore`（委托根包三态助手，WRONGTYPE 归一 `pkgkv.ErrWrongType`）；中立面与本地后端不再住本仓，见 [pkg/kv](https://github.com/oekit/pkg/tree/main/kv) |
 
 ## 三种部署模式（#387）
 
