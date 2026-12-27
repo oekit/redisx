@@ -136,7 +136,7 @@ func (c RedisConfig) normalize() (RedisMode, error) {
 //
 // 用法：
 //
-//	client, err := redis.NewClientFromConfig(ctx, redis.RedisConfig{
+//	client, err := redisx.NewClientFromConfig(ctx, redisx.RedisConfig{
 //	    Host: cfg.Redis.Host, Port: cfg.Redis.Port,
 //	    Password: cfg.Redis.Password, DB: cfg.Redis.DB,
 //	})
