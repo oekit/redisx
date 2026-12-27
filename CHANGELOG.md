@@ -1,3 +1,9 @@
+## [v0.27.3] — 2026-12-28
+
+- docs: 修正 NewClientFromConfig godoc 示例的 redis. 限定符（#426）
+
+关联问题单：redisx#426。
+
 ## [v0.27.2] — 2026-12-26
 
 - ReplicaPicker 拒绝 nil 从库并拷贝快照；doc.go 前缀矩阵订正；README/api-lifecycle 描述更新（#418 #419 #420）
