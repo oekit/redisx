@@ -10,8 +10,8 @@ github.com/klauspost/cpuid/v2 v2.4.0 h1:S6Hrbc7+ywsr0r+RLapfGBHfyefhCTwEh3A0tV91
 github.com/klauspost/cpuid/v2 v2.4.0/go.mod h1:19jmZ9mjzoF//ddRSUsv0zfBTJWh3QJh9FNxZTMrGxU=
 github.com/oekit/concurrency v0.55.4 h1:vMKhcgmL7V6VRNFT/0hgHzCue2tEaiyuMXSI7kkRObY=
 github.com/oekit/concurrency v0.55.4/go.mod h1:eRmqulKv87J2uL4D/CML/GP7JeAoav8Y+ufp9WqSJgw=
-github.com/oekit/logx v0.19.3 h1:V2tw6R3gmI34LTQAwDjkX4sLo8tSQRxVbnWWsopsHoQ=
-github.com/oekit/logx v0.19.3/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
+github.com/oekit/logx v0.20.0 h1:KiI/3hf4+axw0QT0cft2Surd9vMeuftNk8ZmapnWrLs=
+github.com/oekit/logx v0.20.0/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
 github.com/oekit/pkg v0.93.2 h1:4oYDLY+xfLQeLbJubHlM1gvAIw+wdZKc83AZnuYig4o=
 github.com/oekit/pkg v0.93.2/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 github.com/redis/go-redis/v9 v9.24.1 h1:WZ9a1QO2mkLFLYyQ1IPFvS4xBuCuZy9eXtIxppdj/Z0=
