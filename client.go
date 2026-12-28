@@ -2,6 +2,7 @@ package redisx
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"time"
 
@@ -10,6 +11,23 @@ import (
 
 	"github.com/oekit/pkg/contextx"
 )
+
+// isNilUniversalClient 判定 c 是否为 nil（含 typed-nil）：接口恒等判定
+// （c == nil）只挡无类型 nil，挡不住装了 nil 指针的接口值（如
+// (*redis.Client)(nil)）——放行后首个数据操作在 go-redis 内部裸 nil-deref
+// panic，穿透本包的错误归一层（redisx#431）。可 nil 的底层种类按
+// reflect.IsNil 同判。
+func isNilUniversalClient(c redis.UniversalClient) bool {
+	if c == nil {
+		return true
+	}
+	rv := reflect.ValueOf(c)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
+}
 
 // Client 是带 key 前缀的 Redis 客户端封装。
 type Client struct {
@@ -112,8 +130,13 @@ func NewClient(opt *redis.UniversalOptions, opts ...RedisClientOptionFunc) (*Cli
 //     ⇒ 连接语义会变；
 //   - NewClientFromClient 一个参数都不动 ⇒ 纯包装，调用方的连接行为完全不变。
 //
-// 传入 nil 会得到一个不可用的 Client（调用其方法会 panic）——调用方应自行保证非 nil。
+// c 为 nil（含 typed-nil，如 (*redis.Client)(nil)）构造期 fail-fast panic
+// （redisx#431）：此前零校验，nil 会构造成功、首个数据操作在 go-redis 内部
+// 裸 nil-deref panic；两种 nil 形态同一口径拒绝。
 func NewClientFromClient(c redis.UniversalClient, opts ...RedisClientOptionFunc) *Client {
+	if isNilUniversalClient(c) {
+		panic("redisx: NewClientFromClient: nil redis.UniversalClient")
+	}
 	o := &RedisClientOption{}
 	for _, fn := range opts {
 		// nil 选项容忍：条件拼装 opts 时常见 nil append，不 panic（对齐 etcdx 构造器）
