@@ -1,3 +1,9 @@
+## [v0.27.4] — 2026-12-28
+
+- NewClientFromClient 补 nil/typed-nil 守卫（#431）
+
+关联问题单：redisx#431。
+
 ## [v0.27.3] — 2026-12-28
 
 - docs: 修正 NewClientFromConfig godoc 示例的 redis. 限定符（#426）
