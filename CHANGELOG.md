@@ -1,3 +1,9 @@
+## [v0.27.5] — 2026-12-30
+
+- ratelimit NewTokenLimiter / NewPeriodLimit 的 store 守卫拦 typed-nil（#437）
+
+关联问题单：redisx#437。
+
 ## [v0.27.4] — 2026-12-28
 
 - NewClientFromClient 补 nil/typed-nil 守卫（#431）
