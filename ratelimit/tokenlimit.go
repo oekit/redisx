@@ -86,11 +86,11 @@ func WithTokenProbeTimeout(d time.Duration) TokenOption {
 // （沿用 go-zero 惯例）。
 //
 // rate/burst 非法或 keyPrefix 为空属于编程错误，直接 panic。store 为 nil
-// 同样构造期 fail-fast（#168）：历史实现不拦，故障延迟到首次 Allow 的
+// （含 typed-nil，如 (*redis.Client)(nil)，redisx#437）同样构造期 fail-fast（#168）：历史实现不拦，故障延迟到首次 Allow 的
 // nil interface panic，堆栈落在 go-redis 内部帧——与「构造时忘传 client」
 // 的排查路径相同，堆栈无诊断价值。
 func NewTokenLimiter(rate, burst int, store redis.Scripter, keyPrefix string, opts ...TokenOption) *TokenLimiter {
-	if store == nil {
+	if isNilStore(store) {
 		panic("ratelimit: store must not be nil")
 	}
 	if rate <= 0 || burst <= 0 {
