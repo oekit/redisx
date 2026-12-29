@@ -159,11 +159,12 @@ func WithRescueProbeTimeout(d time.Duration) PeriodOption {
 // quota <= 0 属于编程错误，直接 panic（fail-fast，与 NewTokenLimiter 对
 // rate/burst 的校验口径一致）——静默接受会让 Lua 的 current < limit /
 // current == limit 均不成立，每次 Take 都 OverQuota，流量 100% 被拒且无报错（#92）。
-// store 为 nil 同样构造期 fail-fast（#168）：历史实现不拦，故障延迟到首次
+// store 为 nil（含 typed-nil，如 (*redis.Client)(nil)，redisx#437）同样构造期
+// fail-fast（#168）：历史实现不拦，故障延迟到首次
 // Take 的 nil interface panic，堆栈落在 go-redis 内部帧——与「构造时忘传
 // client」的排查路径相同，堆栈无诊断价值。
 func NewPeriodLimit(period time.Duration, quota int64, store redis.Scripter, keyPrefix string, opts ...PeriodOption) *PeriodLimit {
-	if store == nil {
+	if isNilStore(store) {
 		panic("ratelimit: store must not be nil")
 	}
 	if quota <= 0 {
