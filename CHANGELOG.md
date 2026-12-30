@@ -1,3 +1,9 @@
+## [v0.27.6] — 2026-12-30
+
+- distlock 日志选项 nil 保留缺省守卫覆盖 typed-nil（#442）
+
+关联问题单：redisx#442。
+
 ## [v0.27.5] — 2026-12-30
 
 - ratelimit NewTokenLimiter / NewPeriodLimit 的 store 守卫拦 typed-nil（#437）
