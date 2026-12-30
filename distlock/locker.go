@@ -177,10 +177,11 @@ func WithRetryJitter(ratio float64) RedisLockerOption {
 // WithLeaderLogger 同形）：自动续期 watchdog 的告警（续期失败/锁丢失/超过
 // 最大生命周期）只进该 logger，宿主的 zap/slog/hlog 体系无需动进程级
 // logx.SetDefault 即可收编本组件的日志。传 nil 保留缺省（实例私有的
-// logx.Delegating("distlock")，落点与历史行为一致）。
+// logx.Delegating("distlock")，落点与历史行为一致）；typed-nil 同判保留缺省
+// （#442，isNilLogger），不把 nil 指针实现装成实例 logger。
 func WithLogger(log logx.Logger) RedisLockerOption {
 	return func(l *RedisLocker) {
-		if log != nil {
+		if !isNilLogger(log) {
 			l.log = log
 		}
 	}
@@ -266,9 +267,9 @@ func NewRedisLocker(client redis.UniversalClient, opts ...RedisLockerOption) *Re
 }
 
 // logr 返回本实例的 logger（#120，watchdog 告警取用）；零值实例（未经
-// 构造器）兜底回包级缺省，绝不 nil。
+// 构造器）或 nil / typed-nil 实例 logger（#442）兜底回包级缺省，绝不 nil。
 func (l *RedisLocker) logr() logx.Logger {
-	if l.log != nil {
+	if !isNilLogger(l.log) {
 		return l.log
 	}
 	return log
